@@ -15,7 +15,7 @@ import {
   setShuffle,
   useBackendState,
 } from './backend';
-import { DeviceSetting, Fit, MovieFit } from './types';
+import { DeviceSetting, Fit, MOVIE_FITS, MovieFit, PLUGIN_NAME } from './types';
 import { AnimationChangerSection } from './animationChanger';
 import { getClientSettings, useClientSettings } from './clientSettings';
 import { LANGUAGE_NAMES, LangSetting, getLangSetting, getLocale, setLangSetting, t, useLanguage } from './i18n';
@@ -29,7 +29,7 @@ import {
   setIntSetting,
 } from './steam';
 
-const toast = (body: string) => toaster.toast({ title: 'Deck Animations', body });
+const toast = (body: string) => toaster.toast({ title: PLUGIN_NAME, body });
 const guard = (p: Promise<unknown>) => p.catch((err) => toast(String((err as Error)?.message ?? err)));
 
 function formatIdle(sec: number): string {
@@ -317,7 +317,6 @@ export const ShuffleSection: FC = () => {
 };
 
 const SS_FITS: (Fit | 'auto')[] = ['auto', 'cover', 'contain', 'fill', 'none'];
-const MOVIE_FITS: MovieFit[] = ['original', 'contain', 'cover', 'stretch'];
 
 /** The two video sizes in one place: the screensaver player and Steam's boot/suspend
  *  player. Each video can override them (library Options or batch); these are what
@@ -329,9 +328,9 @@ const VideoSizeSection: FC = () => {
     setBusy(true);
     try {
       await fn();
-      if (done) toaster.toast({ title: 'Deck Animations', body: done });
+      if (done) toaster.toast({ title: PLUGIN_NAME, body: done });
     } catch (err) {
-      toaster.toast({ title: 'Deck Animations', body: String((err as Error)?.message ?? err) });
+      toaster.toast({ title: PLUGIN_NAME, body: String((err as Error)?.message ?? err) });
     } finally {
       setBusy(false);
     }
@@ -456,7 +455,9 @@ export const SettingsPanel: FC = () => {
             selectedOption={lang}
             onChange={(o) => {
               setLang(o.data);
-              void setLangSetting(o.data).then(() => setLocale(getLocale()));
+              void setLangSetting(o.data)
+                .then(() => setLocale(getLocale()))
+                .catch(() => {});
             }}
           />
         </PanelSectionRow>

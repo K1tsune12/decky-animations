@@ -248,7 +248,7 @@ function getGamescope(): GamescopeService | null {
       findModuleExport(
         (e: any) => typeof e?.SetDisplayPowerState === 'function' && typeof e?.GetState === 'function',
       ) ?? null;
-    if (!gamescope) console.warn('[deck-animations] Gamescope service not found');
+    if (!gamescope) console.warn('[decky-animations] Gamescope service not found');
   }
   return gamescope ?? null;
 }
@@ -274,7 +274,7 @@ export function interceptSuspend(handler: () => boolean): () => void {
     (e: any) => typeof e?.InitiateSleep === 'function' && typeof e?.OnSuspendRequest === 'function' && 'm_cSuspendBlockers' in e,
   );
   if (!store) {
-    console.warn('[deck-animations] SuspendResumeStore not found');
+    console.warn('[decky-animations] SuspendResumeStore not found');
     return () => {};
   }
   const patched = function (this: SuspendStore, ...args: [boolean?]) {
@@ -282,7 +282,7 @@ export function interceptSuspend(handler: () => boolean): () => void {
     try {
       swallow = handler();
     } catch (err) {
-      console.warn('[deck-animations] suspend handler failed', err);
+      console.warn('[decky-animations] suspend handler failed', err);
     }
     if (!swallow) Object.getPrototypeOf(store).InitiateSleep.apply(this, args);
   };

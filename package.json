@@ -1,7 +1,7 @@
 {
-  "name": "deck-animations",
-  "version": "0.16.7",
-  "description": "Download steamdeckrepo videos and use them as native Steam screensavers on the Steam Deck",
+  "name": "decky-animations",
+  "version": "0.17.0",
+  "description": "Boot, suspend and screensaver animations for the Steam Deck: steamdeckrepo videos, GIFs, clocks, OLED art and live classics",
   "type": "module",
   "scripts": {
     "build": "shx rm -rf dist && rollup -c",

@@ -170,7 +170,7 @@ async function setDisplay(on: boolean): Promise<void> {
     if (!viaGamescope || on) await setDisplayPower(on);
     displayOff = !on;
   } catch (err) {
-    if (!viaGamescope) console.warn('[deck-animations] display power change failed', err);
+    if (!viaGamescope) console.warn('[decky-animations] display power change failed', err);
   }
 }
 
@@ -267,12 +267,12 @@ export function startScreenOffWatcher(): void {
   try {
     stopSuspendHooks = registerSuspendHooks();
   } catch (err) {
-    console.warn('[deck-animations] suspend hooks unavailable', err);
+    console.warn('[decky-animations] suspend hooks unavailable', err);
   }
   try {
     stopIntercept = interceptSuspend(onSuspendRequest);
   } catch (err) {
-    console.warn('[deck-animations] power button handling unavailable', err);
+    console.warn('[decky-animations] power button handling unavailable', err);
   }
   menuTimer = window.setInterval(() => {
     if (menuStore()?.IsAnySideMenuVisible?.()) menuSeenAt = Date.now();

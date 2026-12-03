@@ -1,4 +1,4 @@
-// Deck Animations player. Steam opens this page as a screensaver; config.js
+// Decky Animations player. Steam opens this page as a screensaver; config.js
 // (written by the plugin) sets window.SCREENSAVER_CONFIG:
 //   single:  { mode: 'single', videos: [ 'video.webm' ], fits: [ fit ], boomerang, plays }
 //   shuffle: { mode: 'shuffle', items: [ { kind: 'video', src, fit, boomerang } | { kind: 'page', src } ],

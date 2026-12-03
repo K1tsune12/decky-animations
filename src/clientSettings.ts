@@ -9,9 +9,9 @@ let clientSettings: ClientSettings | null = null;
 const listeners = new Set<() => void>();
 let stopWatching: (() => void) | undefined;
 
-// the rotation folder was renamed; keep it active if it was
-const OLD_ROTATION_ID = 'uioverride-decky-shuffle';
-const ROTATION_FOLDER = 'deck-animations-rotation';
+// the rotation folder was renamed twice; keep it active if it was
+const OLD_ROTATION_IDS = ['uioverride-decky-shuffle', 'uioverride-deck-animations-rotation'];
+const ROTATION_FOLDER = 'decky-animations-rotation';
 
 let realActive = '';
 let previewHoldUntil = 0;
@@ -28,7 +28,7 @@ export function holdRealActive(until: number): void {
 
 export function startClientSettings(): void {
   stopWatching = watchClientSettings((s) => {
-    if (s.screensaverCurrentId === OLD_ROTATION_ID) void activateFolder(ROTATION_FOLDER);
+    if (OLD_ROTATION_IDS.includes(s.screensaverCurrentId)) void activateFolder(ROTATION_FOLDER);
     clientSettings = s;
     setCurrentScreensaverId(s.screensaverCurrentId);
     // a preview changes the active id for a moment: not what the user chose

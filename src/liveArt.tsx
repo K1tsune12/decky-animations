@@ -34,7 +34,8 @@ function loadPages(key: string): void {
 
 function usePage(id: string): string | undefined {
   const state = useBackendState();
-  const key = JSON.stringify([state.classicOptions]);
+  // the clocks' date line follows the language the backend has, so it is part of the key
+  const key = JSON.stringify([state.classicOptions, state.locale]);
   const [, rerender] = useState(0);
   useEffect(() => {
     const l = () => rerender((n) => n + 1);

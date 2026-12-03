@@ -1,4 +1,4 @@
-"""Deck Animations backend (formerly "Decky Screensavers"): boot, suspend and
+"""Decky Animations backend (formerly "Deck Animations" and "Decky Screensavers"): boot, suspend and
 screensaver videos for the Steam Deck, from steamdeckrepo.com, GIPHY, generated
 classics and your own files.
 
@@ -10,6 +10,7 @@ so it costs no extra disk space.
 
 import asyncio
 import hashlib
+import html
 import json
 import os
 import random
@@ -90,10 +91,12 @@ SCREENSAVERS_DIR = os.path.join(decky.DECKY_USER_HOME, ".steam", "root", "config
 VIDEOS_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "videos")
 REPO_CACHE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "repo.json")
 STATE_PATH = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
-CUSTOM_DIR = os.path.join(decky.DECKY_USER_HOME, "Videos", "Deck Animations")
-_OLD_CUSTOM_DIR = os.path.join(decky.DECKY_USER_HOME, "Videos", "Screensavers")
-# the plugin was called "Decky Screensavers"; Decky names data/settings dirs after it
-_OLD_PLUGIN_NAME = "Decky Screensavers"
+PLUGIN_NAME = "Decky Animations"
+CUSTOM_DIR = os.path.join(decky.DECKY_USER_HOME, "Videos", PLUGIN_NAME)
+# earlier names, newest first. Decky names a plugin's data and settings dirs
+# after its folder, so a rename moves them over (see _migrate_old_name).
+_OLD_PLUGIN_NAMES = ("Deck Animations", "Decky Screensavers")
+_OLD_CUSTOM_DIRS = tuple(os.path.join(decky.DECKY_USER_HOME, "Videos", n) for n in ("Deck Animations", "Screensavers"))
 
 # Boot/suspend videos: Steam plays these overrides instead of its own movies.
 MOVIES_DIR = os.path.join(decky.DECKY_USER_HOME, ".steam", "root", "config", "uioverrides", "movies")
@@ -112,7 +115,7 @@ BACKUP_DIR = os.path.join(decky.DECKY_USER_HOME, "Backups")
 # what Steam's CEF on the Deck plays: WebM (VP8/VP9/AV1) and MP4 (H.264/HEVC/AV1/VP9)
 CUSTOM_EXTS = (".webm", ".mp4", ".m4v")
 
-SHUFFLE_FOLDER = "deck-animations-rotation"
+SHUFFLE_FOLDER = "decky-animations-rotation"
 PREVIEW_FOLDER = "decky-preview"  # holds whatever the Preview button shows
 FITS = ("contain", "cover", "none", "fill")
 # boot/suspend videos go through Steam's own player, which crops a 16:10 video on a
@@ -120,7 +123,7 @@ FITS = ("contain", "cover", "none", "fill")
 MOVIE_FITS = ("original", "contain", "cover", "stretch")
 MOVIES_CACHE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "movies")
 # earlier names of the rotation folder ("Decky Shuffle" broke Steam's host mapping)
-_OLD_SHUFFLE_FOLDERS = ("Decky Shuffle", "decky-shuffle")
+_OLD_SHUFFLE_FOLDERS = ("deck-animations-rotation", "Decky Shuffle", "decky-shuffle")
 MARKER = ".decky-screensavers"  # kept from the old name so existing folders stay ours
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -162,6 +165,8 @@ _state = {
     # randomizeEveryMin: also re-pick every N minutes (0 = off); lastShuffle: epoch seconds
     "movies": {"boot": "", "suspend": "", "throbber": "", "shuffleOnBoot": False, "randomizeEveryMin": 0, "lastShuffle": 0, "fit": "original"},
     "importedAnimationChanger": False,
+    # earlier plugin name the data came from (a cut-short move is finished on start)
+    "migratedFrom": "",
     "lastBootId": "",
     # the UI language (e.g. "pt-BR"): the clocks' date line follows it
     "locale": "",
@@ -181,10 +186,7 @@ def _load_json(path, default):
 
 def _save_state():
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_state, f, indent=2)
-    os.replace(tmp, STATE_PATH)
+    _write_text(STATE_PATH, json.dumps(_state, indent=2))
 
 
 def _slim(post):
@@ -214,7 +216,7 @@ def _folder_name(title, video_id):
     if len(name) > 40:
         cut = name[:41]
         name = cut[: cut.rfind("-")] if "-" in cut else name[:40]
-    name = name.strip("-") or video_id.lower()
+    name = name.strip("-") or re.sub(r"[^a-z0-9]+", "-", video_id.lower()).strip("-") or "video"
     used = {entry["folder"] for entry in _state["installed"].values() if entry["id"] != video_id}
     # folders the plugin itself owns and rewrites or removes at will
     used.update({SHUFFLE_FOLDER, PREVIEW_FOLDER, *(_classic_folder(c) for c in CLASSICS)})
@@ -223,29 +225,118 @@ def _folder_name(title, video_id):
         os.path.exists(os.path.join(SCREENSAVERS_DIR, candidate))
         and not os.path.exists(os.path.join(SCREENSAVERS_DIR, candidate, MARKER))
     ):
-        candidate = f"{name}-{video_id.lower()}"
+        # name + id, still a valid label (_FOLDER_RE: at most 52 characters)
+        suffix = re.sub(r"[^a-z0-9]+", "-", video_id.lower()).strip("-") or "video"
+        head = name[: max(0, 51 - len(suffix))].strip("-")
+        candidate = f"{head}-{suffix}" if head else suffix
     return candidate
 
 
-def _link_or_copy(src, dst):
-    if os.path.lexists(dst):
-        os.remove(dst)
+# The backend runs as root (for the backlight), but everything it writes lives in
+# the user's home, which any program of the user can change. So every write goes
+# to a fresh temp file that then replaces the target (a symlink planted at the
+# target is replaced, never followed), ownership changes never follow symlinks,
+# and nothing is written or chowned unless its real path is inside the home.
+_HOME_REAL = os.path.realpath(decky.DECKY_USER_HOME)
+# temp files being written right now: cache cleanup must leave them alone
+_in_flight = set()
+
+
+def _is_root():
+    return getattr(os, "geteuid", lambda: -1)() == 0
+
+
+def _inside_home(path):
+    """Is path's real location inside the user's home, Decky's own folder or a
+    mounted drive (an SD card or USB disk a ~/Videos folder may point to)?"""
+    real = os.path.realpath(path)
+    for root in (_HOME_REAL, os.path.realpath(DECKY_HOME), "/run/media", "/media", "/mnt"):
+        if real == root or real.startswith(root + os.sep):
+            return True
+    return False
+
+
+def _check_home(path):
+    if not _inside_home(path):
+        raise RuntimeError(f"refusing to write outside the home folder: {path}")
+
+
+def _make_dir(path, ours=False):
+    """mkdir -p for a folder the plugin writes into, refused if it really sits
+    outside the home. ours: a folder only the plugin makes (a screensaver
+    folder), where a symlink can only be planted, so it is removed first."""
+    if ours and os.path.islink(path):
+        os.remove(path)
+    os.makedirs(path, exist_ok=True)
+    _check_home(path)
+
+
+def _temp_beside(path):
+    """A new, empty file next to path (O_EXCL: never an existing file or link)."""
+    folder = os.path.dirname(path)
+    _check_home(folder)
+    for _ in range(100):
+        tmp = os.path.join(folder, f".{os.path.basename(path)}.{os.urandom(6).hex()}.tmp")
+        try:
+            return os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644), tmp
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"could not create a temp file next to {path}")
+
+
+def _write_text(path, text):
+    fd, tmp = _temp_beside(path)
     try:
-        os.link(src, dst)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+def _copy_file(src, dst):
+    """Copy src's contents to dst through a temp file (dst is replaced, not followed)."""
+    fd, tmp = _temp_beside(dst)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out, 1 << 20)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+def _link_or_copy(src, dst):
+    """Hardlink src at dst (a copy across filesystems), replacing whatever is there."""
+    _check_home(os.path.dirname(dst))
+    tmp = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.{os.urandom(6).hex()}.tmp")
+    try:
+        # link() never follows dst, and fails if something appeared at tmp meanwhile
+        os.link(src, tmp)
     except OSError:
-        shutil.copyfile(src, dst)
+        _copy_file(src, dst)
+        return
+    try:
+        os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
 
 
 def _own_tree(path):
-    """The backend runs as root (for the backlight); hand files in the user's
-    home back to the user so Steam and the user can manage them."""
-    if getattr(os, "geteuid", lambda: -1)() != 0:
+    """Hand files the plugin made in the user's home back to the user, so Steam
+    and the user can manage them. Symlinks are never followed."""
+    if not _is_root() or not os.path.lexists(path) or not _inside_home(path):
         return
     st = os.stat(decky.DECKY_USER_HOME)
+    if os.path.islink(path):
+        os.lchown(path, st.st_uid, st.st_gid)
+        return
     for root, dirs, files in os.walk(path):
         for name in [root] + [os.path.join(root, n) for n in dirs + files]:
             try:
-                os.chown(name, st.st_uid, st.st_gid)
+                os.chown(name, st.st_uid, st.st_gid, follow_symlinks=False)
             except OSError:
                 pass
 
@@ -268,19 +359,19 @@ def _cache_bust(html):
 def _write_player(folder, config):
     """(Re)write the player page into a screensaver folder."""
     path = os.path.join(SCREENSAVERS_DIR, folder)
-    os.makedirs(path, exist_ok=True)
+    _make_dir(path, ours=True)
     for name in _PLAYER_FILES:
-        shutil.copyfile(os.path.join(_PLAYER_DIR, name), os.path.join(path, name))
-    index = os.path.join(path, "index.html")
-    with open(index, encoding="utf-8") as f:
-        html = f.read()
-    with open(index, "w", encoding="utf-8") as f:
-        f.write(_cache_bust(html))
-    with open(os.path.join(path, "config.js"), "w", encoding="utf-8") as f:
-        f.write(f"window.SCREENSAVER_CONFIG = {json.dumps(config)};\n")
-    with open(os.path.join(path, MARKER), "w", encoding="utf-8") as f:
-        f.write("Managed by the Deck Animations plugin.\n")
+        if name != "index.html":
+            _copy_file(os.path.join(_PLAYER_DIR, name), os.path.join(path, name))
+    with open(os.path.join(_PLAYER_DIR, "index.html"), encoding="utf-8") as f:
+        _write_text(os.path.join(path, "index.html"), _cache_bust(f.read()))
+    _write_text(os.path.join(path, "config.js"), f"window.SCREENSAVER_CONFIG = {json.dumps(config)};\n")
+    _write_marker(path)
     return path
+
+
+def _write_marker(path):
+    _write_text(os.path.join(path, MARKER), "Managed by the Decky Animations plugin.\n")
 
 
 def _webm_duration(path):
@@ -512,8 +603,7 @@ def _set_backlight(on):
             write(name, "bl_power", _BL_POWERDOWN)
             write(name, "brightness", 0)
         if not os.path.exists(_DISPLAY_OFF_FLAG):
-            with open(_DISPLAY_OFF_FLAG, "w", encoding="ascii") as f:
-                json.dump(saved, f)
+            _write_text(_DISPLAY_OFF_FLAG, json.dumps(saved))
     decky.logger.info(f"display {'on' if on else 'off'} ({', '.join(names)})")
 
 def _remove_folder(folder):
@@ -583,7 +673,7 @@ def _sync_shuffle():
             "order": shuffle["order"],
         },
     )
-    os.makedirs(os.path.join(path, "videos"), exist_ok=True)
+    _make_dir(os.path.join(path, "videos"), ours=True)
     for vid in ids:
         name = _video_file(vid)
         _link_or_copy(os.path.join(VIDEOS_DIR, name), os.path.join(path, "videos", name))
@@ -600,7 +690,8 @@ def _classic_folder(classic_id):
 def _classic_options(classic_id):
     """What a generated screensaver's page reads as CLASSIC_CONFIG."""
     options = {k: v for k, v in _state["classicOptions"].get(classic_id, {}).items() if k not in ("shuffleInclude", "disabled")}
-    if not options.get("locale") and _state["locale"]:
+    # the date follows the plugin's language (older versions pinned it per clock)
+    if _state["locale"]:
         options["locale"] = _state["locale"]
     return options
 
@@ -632,7 +723,7 @@ def _write_classic_files(path, classic_id, standalone=True):
     """The page of a generated screensaver from assets/classics, into path.
     standalone: its own Steam screensaver (not an item of the rotation, which
     times its items itself), so it honours the "end after N minutes" setting."""
-    os.makedirs(path, exist_ok=True)
+    _make_dir(path, ours=True)
     options = _classic_options(classic_id)
     overlay = classic_id in OLED_ART and bool(options.get("clock"))
     clock = classic_id in CLOCKS or overlay
@@ -642,17 +733,15 @@ def _write_classic_files(path, classic_id, standalone=True):
     if overlay:
         shared.append("clock-overlay.js")
     for name in shared:
-        shutil.copyfile(os.path.join(_CLASSICS_DIR, name), os.path.join(path, name))
-    shutil.copyfile(os.path.join(_CLASSICS_DIR, classic_id, "main.js"), os.path.join(path, "main.js"))
+        _copy_file(os.path.join(_CLASSICS_DIR, name), os.path.join(path, name))
+    _copy_file(os.path.join(_CLASSICS_DIR, classic_id, "main.js"), os.path.join(path, "main.js"))
     extra = '    <script src="clock.js"></script>\n' if clock else ""
     overlay_tag = ", 'clock-overlay.js'" if overlay else ""
-    with open(os.path.join(path, "index.html"), "w", encoding="utf-8") as f:
-        f.write(_cache_bust(_CLASSIC_HTML.replace("{extra}", extra).replace("{overlay}", overlay_tag)))
+    _write_text(os.path.join(path, "index.html"), _cache_bust(_CLASSIC_HTML.replace("{extra}", extra).replace("{overlay}", overlay_tag)))
     minutes = _state["playback"].get("pageMinutes", 0)
     if standalone and minutes:
         options["endAfterSec"] = minutes * 60
-    with open(os.path.join(path, "config.js"), "w", encoding="utf-8") as f:
-        f.write(f"window.CLASSIC_CONFIG = {json.dumps(options)};\n")
+    _write_text(os.path.join(path, "config.js"), f"window.CLASSIC_CONFIG = {json.dumps(options)};\n")
 
 
 def _write_classic(classic_id):
@@ -663,33 +752,61 @@ def _write_classic(classic_id):
         return
     path = os.path.join(SCREENSAVERS_DIR, _classic_folder(classic_id))
     _write_classic_files(path, classic_id)
-    with open(os.path.join(path, MARKER), "w", encoding="utf-8") as f:
-        f.write("Managed by the Deck Animations plugin.\n")
+    _write_marker(path)
     _own_tree(path)
+
+
+# Big files: no overall limit (aiohttp's default ends any request after 5 minutes),
+# but give up on a connection that stalls. API calls get a plain overall limit.
+_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
+_API_TIMEOUT = aiohttp.ClientTimeout(total=60)
+
+
+async def _stream_to_file(url, dest):
+    """GET url into a fresh temp file next to dest, at most _MAX_URL_BYTES.
+    Returns the temp path (the caller moves or removes it)."""
+    fd, tmp = _temp_beside(dest)
+    _in_flight.add(tmp)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async with aiohttp.ClientSession(timeout=_DOWNLOAD_TIMEOUT) as web:
+                async with web.get(url, ssl=_SSL_CTX) as res:
+                    if res.status != 200:
+                        raise RuntimeError(f"HTTP {res.status}")
+                    size = 0
+                    async for chunk in res.content.iter_chunked(1 << 16):
+                        size += len(chunk)
+                        if size > _MAX_URL_BYTES:
+                            raise RuntimeError("file is larger than 1 GB")
+                        f.write(chunk)
+        return tmp
+    except (asyncio.TimeoutError, TimeoutError):
+        os.remove(tmp)
+        raise RuntimeError("the download stalled (no data for a minute)") from None
+    except BaseException:
+        os.remove(tmp)
+        raise
+    finally:
+        _in_flight.discard(tmp)
 
 
 async def _download(url, dest, kind):
     """Download url to dest, checking it really is a `kind` ('webm'/'mp4') video."""
-    tmp = dest + ".part"
+    tmp = await _stream_to_file(url, dest)
     try:
-        async with aiohttp.ClientSession() as web:
-            async with web.get(url, ssl=_SSL_CTX) as res:
-                if res.status != 200:
-                    raise RuntimeError(f"HTTP {res.status}")
-                with open(tmp, "wb") as f:
-                    async for chunk in res.content.iter_chunked(1 << 16):
-                        f.write(chunk)
         if _video_kind(tmp) != kind:
             raise RuntimeError(f"not a {kind} file")
         os.replace(tmp, dest)
     finally:
-        if os.path.exists(tmp):
+        if os.path.lexists(tmp):
             os.remove(tmp)
 
 
 async def _ffmpeg_to_webm(args, dest):
     """Run ffmpeg with `args` (input and filters) writing a WebM to dest."""
-    tmp = dest + ".part.webm"
+    fd, tmp = _temp_beside(dest + ".webm")
+    os.close(fd)
+    _in_flight.add(tmp)
     # Decky is a PyInstaller bundle: it points LD_LIBRARY_PATH at its own (older)
     # libstdc++, which the system ffmpeg must not inherit.
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
@@ -698,7 +815,7 @@ async def _ffmpeg_to_webm(args, dest):
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args, tmp,
+            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args, "-f", "webm", tmp,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=env,
         )
         try:
@@ -716,7 +833,8 @@ async def _ffmpeg_to_webm(args, dest):
                 await proc.wait()
             except ProcessLookupError:
                 pass
-        if os.path.exists(tmp):
+        _in_flight.discard(tmp)
+        if os.path.lexists(tmp):
             os.remove(tmp)
 
 
@@ -741,7 +859,7 @@ async def _fitted_movie(video_id, fit):
     src = _video_path(video_id)
     if fit not in _MOVIE_FILTERS or not _FFMPEG:
         return src
-    os.makedirs(MOVIES_CACHE, exist_ok=True)
+    _make_dir(MOVIES_CACHE, ours=True)
     dest = os.path.join(MOVIES_CACHE, f"{video_id}.{fit}.webm")
     if os.path.exists(dest) and os.path.getmtime(dest) >= os.path.getmtime(src):
         return dest
@@ -789,6 +907,11 @@ def _uninstall_entry(video_id):
     _remove_folder(entry["folder"])
     if _ID_RE.match(video_id) and os.path.exists(path):
         os.remove(path)
+        # and its 16:9 re-encodes for the boot/suspend player
+        for fit in _MOVIE_FILTERS:
+            cached = os.path.join(MOVIES_CACHE, f"{video_id}.{fit}.webm")
+            if os.path.lexists(cached):
+                os.remove(cached)
     for slot in MOVIE_FILES:
         if _state["movies"][slot] == video_id:
             _state["movies"][slot] = ""
@@ -871,40 +994,78 @@ def _shuffle_movies():
     _state["movies"]["lastShuffle"] = time.time()
 
 
+def _keep_real_file(path):
+    """Move a real (non-symlink) file out of a movie slot as *.orig, never over
+    an earlier one: the user's own video is never deleted."""
+    orig = path + ".orig"
+    n = 2
+    while os.path.lexists(orig):
+        orig = f"{path}.orig{n}"
+        n += 1
+    os.replace(path, orig)
+
+
+def _our_link(path):
+    """Is path a symlink this plugin made (pointing into its videos or cache)?"""
+    if not os.path.islink(path):
+        return False
+    target = os.readlink(path)
+    data_root = os.path.dirname(decky.DECKY_PLUGIN_RUNTIME_DIR)
+    ours = [VIDEOS_DIR, MOVIES_CACHE]
+    for old in _OLD_PLUGIN_NAMES:
+        ours += [os.path.join(data_root, old, "videos"), os.path.join(data_root, old, "movies")]
+    return any(target.startswith(d + os.sep) for d in ours)
+
+
+# one re-apply at a time: a re-encode takes a while, and the slot must never be
+# left empty or raced by the timer, a dropdown and Shuffle now at once
+_movies_lock = asyncio.Lock()
+
+
 async def _apply_movies():
     """Point Steam's movie overrides at the chosen library videos. Only ever
     replaces symlinks; a real file someone put there is kept as *.orig."""
-    os.makedirs(MOVIES_DIR, exist_ok=True)
-    default_fit = _state["movies"].get("fit", "original")
-    for slot, name in MOVIE_FILES.items():
+    async with _movies_lock:
+        _make_dir(MOVIES_DIR)
+        default_fit = _state["movies"].get("fit", "original")
+        for slot, name in MOVIE_FILES.items():
+            path = os.path.join(MOVIES_DIR, name)
+            video_id = _state["movies"].get(slot, "")
+            entry = _state["installed"].get(video_id)
+            if video_id and (not entry or entry.get("disabled") or not os.path.exists(_video_path(video_id))):
+                _state["movies"][slot] = video_id = ""
+            if not video_id:
+                if os.path.islink(path):
+                    os.remove(path)
+                continue
+            target = _video_path(video_id)
+            # the video's own choice (Options in the library), else the global one
+            fit = entry.get("movieFit") if entry.get("movieFit") in MOVIE_FITS else default_fit
+            if fit != "original":
+                try:
+                    target = await _fitted_movie(video_id, fit)
+                except Exception:  # pylint: disable=broad-except
+                    decky.logger.exception(f"could not re-encode {video_id} for the {slot} slot; using the original")
+            if os.path.lexists(path) and not os.path.islink(path):
+                _keep_real_file(path)
+            # the new link replaces the old one in one step: the slot is never empty
+            tmp = f"{path}.{os.urandom(6).hex()}.tmp"
+            os.symlink(target, tmp)
+            if _is_root():
+                st = os.stat(decky.DECKY_USER_HOME)
+                os.lchown(tmp, st.st_uid, st.st_gid)
+            os.replace(tmp, path)
+        _own_tree(MOVIES_DIR)
+
+
+def _restore_movie_slots():
+    """On uninstall: drop the plugin's links and put back what was there before."""
+    for name in MOVIE_FILES.values():
         path = os.path.join(MOVIES_DIR, name)
-        video_id = _state["movies"].get(slot, "")
-        entry = _state["installed"].get(video_id)
-        if video_id and (not entry or entry.get("disabled") or not os.path.exists(_video_path(video_id))):
-            _state["movies"][slot] = video_id = ""
-        if os.path.islink(path):
+        if _our_link(path):
             os.remove(path)
-        if not video_id:
-            continue
-        if os.path.exists(path):
-            orig = path + ".orig"
-            if os.path.exists(orig):
-                os.remove(path)
-            else:
-                os.replace(path, orig)
-        target = _video_path(video_id)
-        # the video's own choice (Options in the library), else the global one
-        fit = entry.get("movieFit") if entry.get("movieFit") in MOVIE_FITS else default_fit
-        if fit != "original":
-            try:
-                target = await _fitted_movie(video_id, fit)
-            except Exception:  # pylint: disable=broad-except
-                decky.logger.exception(f"could not re-encode {video_id} for the {slot} slot; using the original")
-        os.symlink(target, path)
-        if getattr(os, "geteuid", lambda: -1)() == 0:
-            st = os.stat(decky.DECKY_USER_HOME)
-            os.lchown(path, st.st_uid, st.st_gid)
-    _own_tree(MOVIES_DIR)
+        if not os.path.lexists(path) and os.path.isfile(path + ".orig"):
+            os.replace(path + ".orig", path)
 
 
 def _find_animation_changer():
@@ -939,14 +1100,44 @@ def _ac_backup(ac_data, ac_config):
     """Back up Animation Changer: hardlinks for the videos (no extra space), a
     copy of its config, and where both came from (for restoring)."""
     backup = os.path.join(BACKUP_DIR, f"{_AC_BACKUP_PREFIX}{time.strftime('%Y-%m-%d %H%M%S')}")
+    new_backup_dir = not os.path.isdir(BACKUP_DIR)
+    _make_dir(BACKUP_DIR)
+    if new_backup_dir and _is_root():
+        # made by root just now: the user must be able to manage their backups
+        st = os.stat(decky.DECKY_USER_HOME)
+        os.lchown(BACKUP_DIR, st.st_uid, st.st_gid)
     if os.path.isdir(ac_data):
         _link_tree(ac_data, os.path.join(backup, "data"))
-    os.makedirs(os.path.join(backup, "settings"), exist_ok=True)
-    shutil.copyfile(ac_config, os.path.join(backup, "settings", "config.json"))
-    with open(os.path.join(backup, "backup.json"), "w", encoding="utf-8") as f:
-        json.dump({"data": ac_data, "config": ac_config, "created": time.time()}, f, indent=2)
-    _own_tree(BACKUP_DIR)
+    _make_dir(backup, ours=True)
+    _make_dir(os.path.join(backup, "settings"), ours=True)
+    _copy_file(ac_config, os.path.join(backup, "settings", "config.json"))
+    # where it came from, for information only: a restore never trusts these
+    # paths (the file sits in the user's home and anyone could edit it)
+    _write_text(
+        os.path.join(backup, "backup.json"),
+        json.dumps({"data": ac_data, "config": ac_config, "created": time.time()}, indent=2),
+    )
+    _own_tree(backup)
     return backup
+
+
+def _ac_restore_target(meta):
+    """Where a restore may write: the Animation Changer found on this Deck, or
+    else the paths recorded in backup.json, but only if they are Decky's own
+    data/settings folders for a plugin (never anything else root could reach)."""
+    found = _find_animation_changer()
+    if found:
+        return found
+    data, config = str(meta.get("data") or ""), str(meta.get("config") or "")
+    if not data or not config or os.path.basename(config) != "config.json":
+        return None
+    data_root = os.path.realpath(os.path.join(DECKY_HOME, "data"))
+    settings_root = os.path.realpath(os.path.join(DECKY_HOME, "settings"))
+    real_data = os.path.realpath(data)
+    real_config_dir = os.path.realpath(os.path.dirname(config))
+    if os.path.dirname(real_data) != data_root or os.path.dirname(real_config_dir) != settings_root:
+        return None
+    return real_data, os.path.join(real_config_dir, "config.json")
 
 
 def _ac_backup_path(name):
@@ -955,7 +1146,7 @@ def _ac_backup_path(name):
     if not name.startswith(_AC_BACKUP_PREFIX) or "/" in name or "\\" in name or ".." in name:
         raise RuntimeError("invalid backup")
     path = os.path.join(BACKUP_DIR, name)
-    if not os.path.isdir(path):
+    if os.path.islink(path) or not os.path.isdir(path) or not _inside_home(path):
         raise RuntimeError("backup not found")
     return path
 
@@ -979,7 +1170,7 @@ def _link_tree(src, dst):
     """Mirror src into dst with hardlinks (copies across filesystems)."""
     for root, _, files in os.walk(src):
         target = os.path.join(dst, os.path.relpath(root, src))
-        os.makedirs(target, exist_ok=True)
+        _make_dir(target)
         for name in files:
             source = os.path.join(root, name)
             if os.path.islink(source):
@@ -987,7 +1178,7 @@ def _link_tree(src, dst):
             _link_or_copy(source, os.path.join(target, name))
 
 
-def _import_file(src):
+async def _import_file(src):
     """Add a video from the Deck's storage as a screensaver. Returns its entry."""
     src = os.path.realpath(src)
     if not os.path.isfile(src):
@@ -1001,37 +1192,102 @@ def _import_file(src):
     digest = hashlib.sha1(f"{src}:{os.path.getsize(src)}".encode()).hexdigest()[:10]
     video_id = f"local-{digest}"
     name = f"{video_id}.{kind}"
-    _link_or_copy(src, os.path.join(VIDEOS_DIR, name))
+    # a copy from the SD card can take a while: keep the backend responsive
+    await asyncio.to_thread(_link_or_copy, src, os.path.join(VIDEOS_DIR, name))
     title = os.path.splitext(os.path.basename(src))[0]
     return _add_local_entry(video_id, name, title, "custom", {"source": src, "screensaver": True})
 
 
 def _cache_files():
-    """Files the plugin can recreate: catalog cache and interrupted downloads."""
+    """Files the plugin can recreate: the catalog cache, leftovers of interrupted
+    downloads and conversions, and 16:9 re-encodes no boot/suspend slot uses."""
     files = [REPO_CACHE] if os.path.exists(REPO_CACHE) else []
-    files += [os.path.join(VIDEOS_DIR, n) for n in os.listdir(VIDEOS_DIR) if n.endswith(".part")]
+    for folder in (VIDEOS_DIR, MOVIES_CACHE, CUSTOM_DIR):
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            leftover = name.endswith((".part", ".part.webm", ".download")) or (name.startswith(".") and name.endswith(".tmp"))
+            if leftover and path not in _in_flight and os.path.isfile(path):
+                files.append(path)
+    if os.path.isdir(MOVIES_CACHE):
+        in_use = {os.path.realpath(os.path.join(MOVIES_DIR, n)) for n in MOVIE_FILES.values()}
+        for name in os.listdir(MOVIES_CACHE):
+            path = os.path.join(MOVIES_CACHE, name)
+            if name.endswith(".webm") and not name.startswith(".") and os.path.realpath(path) not in in_use:
+                files.append(path)
     return files
 
 
+def _merge_move(src, dst):
+    """Move src to dst. Folders merge; a file already at dst is kept."""
+    if os.path.islink(src):
+        return
+    if os.path.isdir(src) and os.path.isdir(dst):
+        for name in os.listdir(src):
+            _merge_move(os.path.join(src, name), os.path.join(dst, name))
+        try:
+            os.rmdir(src)
+        except OSError:
+            pass  # something stayed behind (a file both had)
+    elif not os.path.lexists(dst):
+        shutil.move(src, dst)
+
+
 def _migrate_old_name():
-    """Bring settings, library and custom folder over from the old plugin name.
-    Runs once: only when this plugin has no state yet and the old one does."""
-    old_settings = os.path.join(os.path.dirname(decky.DECKY_PLUGIN_SETTINGS_DIR), _OLD_PLUGIN_NAME)
-    old_runtime = os.path.join(os.path.dirname(decky.DECKY_PLUGIN_RUNTIME_DIR), _OLD_PLUGIN_NAME)
-    if not os.path.exists(STATE_PATH) and os.path.isfile(os.path.join(old_settings, "state.json")):
-        os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
-        for name in os.listdir(old_settings):
-            shutil.move(os.path.join(old_settings, name), os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, name))
+    """Bring settings, library and custom folder over from an earlier plugin name.
+    Videos move before settings, so a state.json here means the library is here
+    too; a move cut short (power loss, a full disk) is finished on the next start."""
+    settings_root = os.path.dirname(decky.DECKY_PLUGIN_SETTINGS_DIR)
+    runtime_root = os.path.dirname(decky.DECKY_PLUGIN_RUNTIME_DIR)
+    have_state = os.path.exists(STATE_PATH)
+    migrated = _load_json(STATE_PATH, {}).get("migratedFrom", "") if have_state else ""
+    for old in _OLD_PLUGIN_NAMES:
+        old_settings = os.path.join(settings_root, old)
+        old_runtime = os.path.join(runtime_root, old)
+        fresh = not have_state and os.path.isfile(os.path.join(old_settings, "state.json"))
+        if not fresh and migrated != old:
+            continue
         if os.path.isdir(old_runtime):
             os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
-            for name in os.listdir(old_runtime):
-                target = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, name)
-                if not os.path.exists(target):
-                    shutil.move(os.path.join(old_runtime, name), target)
-        decky.logger.info(f"migrated settings and library from '{_OLD_PLUGIN_NAME}'")
-    if os.path.isdir(_OLD_CUSTOM_DIR) and not os.path.exists(CUSTOM_DIR):
-        os.rename(_OLD_CUSTOM_DIR, CUSTOM_DIR)
-        decky.logger.info(f"renamed {_OLD_CUSTOM_DIR} to {CUSTOM_DIR}")
+            _merge_move(old_runtime, decky.DECKY_PLUGIN_RUNTIME_DIR)
+        if fresh:
+            os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+            _merge_move(old_settings, decky.DECKY_PLUGIN_SETTINGS_DIR)
+            state = _load_json(STATE_PATH, {})
+            if isinstance(state, dict):
+                state["migratedFrom"] = old
+                _write_text(STATE_PATH, json.dumps(state, indent=2))
+            decky.logger.info(f"migrated settings and library from '{old}'")
+        break
+    for old_dir in _OLD_CUSTOM_DIRS:
+        if os.path.isdir(old_dir) and not os.path.islink(old_dir) and not os.path.lexists(CUSTOM_DIR):
+            os.rename(old_dir, CUSTOM_DIR)
+            decky.logger.info(f"renamed {old_dir} to {CUSTOM_DIR}")
+
+
+def _remove_old_installs():
+    """A new name makes Decky install this version next to the old one instead
+    of over it, and two copies would fight over the same Steam folders. Once
+    the data has moved here, remove the old copy's plugin folder (it stops for
+    good when Decky restarts). Returns the names removed."""
+    plugins_root = os.path.join(DECKY_HOME, "plugins")
+    mine = os.path.realpath(_PLUGIN_DIR)
+    removed = []
+    for folder in os.listdir(plugins_root) if os.path.isdir(plugins_root) else []:
+        path = os.path.join(plugins_root, folder)
+        if os.path.islink(path) or not os.path.isdir(path) or os.path.realpath(path) == mine:
+            continue
+        meta = _load_json(os.path.join(path, "plugin.json"), {})
+        if isinstance(meta, dict) and meta.get("name") in _OLD_PLUGIN_NAMES:
+            shutil.rmtree(path)
+            removed.append(meta["name"])
+            decky.logger.info(f"removed the old install '{meta['name']}' ({path})")
+    return removed
+
+
+# old installs removed on this start (the UI asks for a Decky restart)
+_removed_old = []
 
 
 def _public_state():
@@ -1051,6 +1307,8 @@ def _public_state():
         "screensaverFit": _state["screensaverFit"],
         "screensaversDir": SCREENSAVERS_DIR,
         "customDir": CUSTOM_DIR,
+        "removedOldInstalls": _removed_old,
+        "locale": _state["locale"],
     }
 
 
@@ -1061,19 +1319,34 @@ class Plugin:
         global _repo
         try:
             _migrate_old_name()
+            if os.path.exists(STATE_PATH):
+                _removed_old[:] = _remove_old_installs()
         except Exception:  # pylint: disable=broad-except
             decky.logger.exception("migration from the old plugin name failed")
         os.makedirs(VIDEOS_DIR, exist_ok=True)
-        os.makedirs(SCREENSAVERS_DIR, exist_ok=True)
-        if not os.path.isdir(CUSTOM_DIR):
-            os.makedirs(CUSTOM_DIR, exist_ok=True)
-            _own_tree(os.path.dirname(CUSTOM_DIR))
+        try:
+            _make_dir(SCREENSAVERS_DIR)
+            if not os.path.isdir(CUSTOM_DIR):
+                videos = os.path.dirname(CUSTOM_DIR)
+                new_videos = not os.path.isdir(videos)
+                _make_dir(CUSTOM_DIR)
+                # hand back only what was made here, never the rest of ~/Videos
+                _own_tree(CUSTOM_DIR)
+                if new_videos and _is_root():
+                    st = os.stat(decky.DECKY_USER_HOME)
+                    os.lchown(videos, st.st_uid, st.st_gid)
+        except Exception:  # pylint: disable=broad-except
+            # a folder pointing somewhere odd must not keep the whole plugin from loading
+            decky.logger.exception("could not prepare the screensaver or custom video folder")
         loaded = _load_json(STATE_PATH, {})
+        loaded = loaded if isinstance(loaded, dict) else {}
         _state["installed"] = loaded.get("installed", {})
+        _state["migratedFrom"] = str(loaded.get("migratedFrom", ""))
         for entry in _state["installed"].values():
             src = entry.get("source", "")
-            if src.startswith(_OLD_CUSTOM_DIR + os.sep):
-                entry["source"] = CUSTOM_DIR + src[len(_OLD_CUSTOM_DIR):]
+            for old_dir in _OLD_CUSTOM_DIRS:
+                if src.startswith(old_dir + os.sep):
+                    entry["source"] = CUSTOM_DIR + src[len(old_dir):]
         loaded_shuffle = loaded.get("shuffle", {})
         _state["shuffle"].update(loaded_shuffle)
         # before plays/seconds were split there was one "clipSeconds" for everything
@@ -1149,7 +1422,7 @@ class Plugin:
         except Exception:  # pylint: disable=broad-except
             decky.logger.exception("failed to apply boot/suspend videos")
         self._convert_task = asyncio.get_running_loop().create_task(self._convert_gifs())
-        decky.logger.info("Deck Animations backend loaded")
+        decky.logger.info("Decky Animations backend loaded")
 
     async def _convert_gifs(self):
         """GIFs saved as MP4 by versions before 0.14.1 play black (no H.264 in Steam):
@@ -1197,7 +1470,7 @@ class Plugin:
                 _set_backlight(True)
             except Exception:  # pylint: disable=broad-except
                 decky.logger.exception("failed to restore backlight")
-        decky.logger.info("Deck Animations backend unloaded")
+        decky.logger.info("Decky Animations backend unloaded")
 
     async def _uninstall(self):
         for entry in _state["installed"].values():
@@ -1206,7 +1479,12 @@ class Plugin:
             _remove_folder(_classic_folder(classic_id))
         _remove_folder(SHUFFLE_FOLDER)
         _remove_folder(PREVIEW_FOLDER)
-        decky.logger.info("Deck Animations uninstalled; screensaver folders removed")
+        # Steam would keep playing the plugin's boot/suspend videos otherwise
+        try:
+            _restore_movie_slots()
+        except Exception:  # pylint: disable=broad-except
+            decky.logger.exception("could not restore the boot/suspend videos")
+        decky.logger.info("Decky Animations uninstalled; screensaver folders and boot/suspend videos removed")
 
     async def get_repo(self, force: bool = False):
         """Return the steamdeckrepo catalog, cached for REPO_TTL_SEC."""
@@ -1214,7 +1492,7 @@ class Plugin:
         if not force and _repo["posts"] and time.time() - _repo["fetched_at"] < REPO_TTL_SEC:
             return {"ok": True, "posts": _repo["posts"]}
         try:
-            async with aiohttp.ClientSession() as web:
+            async with aiohttp.ClientSession(timeout=_API_TIMEOUT) as web:
                 async with web.get(REPO_URL, ssl=_SSL_CTX) as res:
                     if res.status == 429:
                         raise RuntimeError("steamdeckrepo rate limit hit, try again in a minute")
@@ -1223,8 +1501,7 @@ class Plugin:
                     data = await res.json(content_type=None)
             posts = [_slim(p) for p in data["posts"] if p.get("type") in ("boot_video", "suspend_video") and p.get("video")]
             _repo = {"fetched_at": time.time(), "posts": posts}
-            with open(REPO_CACHE, "w", encoding="utf-8") as f:
-                json.dump(_repo, f)
+            _write_text(REPO_CACHE, json.dumps(_repo))
             return {"ok": True, "posts": posts}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("get_repo failed")
@@ -1295,7 +1572,7 @@ class Plugin:
     async def import_video(self, path: str):
         """Import one video file picked on the Deck."""
         try:
-            _import_file(path)
+            await _import_file(path)
             _sync_shuffle()
             _save_state()
             return {"ok": True, "state": _public_state()}
@@ -1311,35 +1588,24 @@ class Plugin:
             if not re.match(r"^https?://", url):
                 return {"ok": False, "error": "use a direct http(s) link to a .webm or .mp4 file"}
             base = re.sub(r"[^\w .()-]+", "", os.path.basename(unquote(url.split("?")[0].split("#")[0])))
-            stem = os.path.splitext(base)[0].strip() or "video"
-            os.makedirs(CUSTOM_DIR, exist_ok=True)
-            tmp = os.path.join(CUSTOM_DIR, f".{stem}.download")
+            stem = os.path.splitext(base)[0].strip(" .") or "video"
+            _make_dir(CUSTOM_DIR)
+            tmp = await _stream_to_file(url, os.path.join(CUSTOM_DIR, stem))
             try:
-                async with aiohttp.ClientSession() as web:
-                    async with web.get(url, ssl=_SSL_CTX) as res:
-                        if res.status != 200:
-                            raise RuntimeError(f"HTTP {res.status}")
-                        size = 0
-                        with open(tmp, "wb") as f:
-                            async for chunk in res.content.iter_chunked(1 << 16):
-                                size += len(chunk)
-                                if size > _MAX_URL_BYTES:
-                                    raise RuntimeError("file is larger than 1 GB")
-                                f.write(chunk)
                 kind = _video_kind(tmp)
                 if not kind:
                     raise RuntimeError("not a .webm or .mp4 video")
                 dest = os.path.join(CUSTOM_DIR, f"{stem}.{kind}")
                 n = 2
-                while os.path.exists(dest):
+                while os.path.lexists(dest):
                     dest = os.path.join(CUSTOM_DIR, f"{stem} ({n}).{kind}")
                     n += 1
                 os.replace(tmp, dest)
             finally:
-                if os.path.exists(tmp):
+                if os.path.lexists(tmp):
                     os.remove(tmp)
             _own_tree(CUSTOM_DIR)
-            entry = _import_file(dest)
+            entry = await _import_file(dest)
             _sync_shuffle()
             _save_state()
             return {"ok": True, "state": _public_state(), "title": entry["title"]}
@@ -1357,7 +1623,7 @@ class Plugin:
                 if not os.path.isfile(src) or src in known:
                     continue
                 try:
-                    _import_file(src)
+                    await _import_file(src)
                     added += 1
                 except RuntimeError:
                     skipped.append(name)
@@ -1367,9 +1633,6 @@ class Plugin:
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("scan_custom_folder failed")
             return {"ok": False, "error": str(err)}
-
-    async def set_boomerang(self, video_id: str, enabled: bool):
-        return await self.set_options(video_id, {"boomerang": enabled})
 
     async def set_options(self, video_id: str, patch: dict):
         """Per-video options: screensaver (bool, listed in Steam), boomerang (bool),
@@ -1472,17 +1735,16 @@ class Plugin:
             _remove_folder(PREVIEW_FOLDER)
             if kind == "image":
                 path = os.path.join(SCREENSAVERS_DIR, PREVIEW_FOLDER)
-                os.makedirs(path, exist_ok=True)
+                _make_dir(path, ours=True)
                 fit = {"none": "scale-down", "fill": "fill"}.get(_default_fit(), _default_fit())
-                with open(os.path.join(path, "index.html"), "w", encoding="utf-8") as f:
-                    f.write(
-                        "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Decky Screensaver</title>"
-                        "<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}"
-                        f"img{{width:100%;height:100%;object-fit:{fit};display:block}}</style></head>"
-                        f"<body><img src={json.dumps(url)}></body></html>"
-                    )
-                with open(os.path.join(path, MARKER), "w", encoding="utf-8") as f:
-                    f.write("Managed by the Deck Animations plugin.\n")
+                _write_text(
+                    os.path.join(path, "index.html"),
+                    "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Decky Screensaver</title>"
+                    "<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}"
+                    f"img{{width:100%;height:100%;object-fit:{fit};display:block}}</style></head>"
+                    f"<body><img src=\"{html.escape(url, quote=True)}\"></body></html>",
+                )
+                _write_marker(path)
             else:
                 path = _write_player(
                     PREVIEW_FOLDER,
@@ -1511,8 +1773,7 @@ class Plugin:
             _remove_folder(PREVIEW_FOLDER)
             path = os.path.join(SCREENSAVERS_DIR, PREVIEW_FOLDER)
             _write_classic_files(path, classic_id, standalone=False)
-            with open(os.path.join(path, MARKER), "w", encoding="utf-8") as f:
-                f.write("Managed by the Deck Animations plugin.\n")
+            _write_marker(path)
             _own_tree(path)
             return {"ok": True, "folder": PREVIEW_FOLDER}
         except Exception as err:  # pylint: disable=broad-except
@@ -1559,14 +1820,18 @@ class Plugin:
             _state["movies"]["randomizeEveryMin"] = patch["randomizeEveryMin"]
             # count the interval from now, not from the last boot
             _state["movies"]["lastShuffle"] = time.time()
+        error = ""
         if patch.get("fit") in MOVIE_FITS and patch["fit"] != _state["movies"].get("fit"):
             _state["movies"]["fit"] = patch["fit"]
             try:
                 await _apply_movies()
             except Exception as err:  # pylint: disable=broad-except
                 decky.logger.exception("re-applying movies failed")
-                return {"ok": False, "error": str(err)}
+                error = str(err)
+        # saved either way: the choice is valid even if applying it failed
         _save_state()
+        if error:
+            return {"ok": False, "error": error}
         return {"ok": True, "state": _public_state()}
 
     async def set_locale(self, locale: str):
@@ -1581,7 +1846,7 @@ class Plugin:
                     _write_classic(classic_id)
                 _sync_shuffle()
                 _save_state()
-            return {"ok": True}
+            return {"ok": True, "state": _public_state()}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("set_locale failed")
             return {"ok": False, "error": str(err)}
@@ -1611,19 +1876,18 @@ class Plugin:
         try:
             path = _ac_backup_path(name)
             meta = _load_json(os.path.join(path, "backup.json"), {})
-            found = _find_animation_changer()
-            ac_data = meta.get("data") or (found and found[0])
-            ac_config = meta.get("config") or (found and found[1])
-            if not ac_data or not ac_config:
+            target = _ac_restore_target(meta if isinstance(meta, dict) else {})
+            if not target:
                 return {"ok": False, "error": "don't know where Animation Changer keeps its files"}
+            ac_data, ac_config = target
             if os.path.isdir(os.path.join(path, "data")):
                 _link_tree(os.path.join(path, "data"), ac_data)
             saved = os.path.join(path, "settings", "config.json")
-            if os.path.isfile(saved):
-                os.makedirs(os.path.dirname(ac_config), exist_ok=True)
+            if os.path.isfile(saved) and not os.path.islink(saved):
+                _make_dir(os.path.dirname(ac_config))
                 if os.path.isfile(ac_config):
-                    shutil.copyfile(ac_config, ac_config + ".before-restore")
-                shutil.copyfile(saved, ac_config)
+                    _copy_file(ac_config, ac_config + ".before-restore")
+                _copy_file(saved, ac_config)
             _own_tree(ac_data)
             _own_tree(os.path.dirname(ac_config))
             return {"ok": True, "state": _public_state()}
@@ -1708,7 +1972,8 @@ class Plugin:
         try:
             if classic_id not in CLASSICS:
                 return {"ok": False, "error": "unknown classic"}
-            options = _state["classicOptions"].setdefault(classic_id, {})
+            # changes go to a copy, kept only once the whole patch is valid
+            options = dict(_state["classicOptions"].get(classic_id, {}))
             if "shuffleInclude" in patch:
                 options["shuffleInclude"] = bool(patch["shuffleInclude"])
             look = False
@@ -1749,6 +2014,7 @@ class Plugin:
                         return {"ok": False, "error": "invalid locale"}
                     options["locale"] = locale
                     look = True
+            _state["classicOptions"][classic_id] = options
             if look and classic_id in _state["classics"]:
                 _write_classic(classic_id)
             _sync_shuffle()
@@ -1862,7 +2128,7 @@ class Plugin:
             if query.strip():
                 endpoint = "search"
                 params["q"] = query.strip()[:50]
-            async with aiohttp.ClientSession() as web:
+            async with aiohttp.ClientSession(timeout=_API_TIMEOUT) as web:
                 async with web.get(GIPHY_API.format(endpoint=endpoint), params=params, ssl=_SSL_CTX) as res:
                     if res.status in (401, 403):
                         raise RuntimeError("GIPHY rejected the API key")
@@ -1909,8 +2175,11 @@ class Plugin:
                 await _download(GIPHY_MP4.format(id=gif_id), os.path.join(VIDEOS_DIR, name), "mp4")
                 if _FFMPEG:
                     webm = f"{video_id}.webm"
-                    await _to_webm(os.path.join(VIDEOS_DIR, name), os.path.join(VIDEOS_DIR, webm))
-                    os.remove(os.path.join(VIDEOS_DIR, name))
+                    try:
+                        await _to_webm(os.path.join(VIDEOS_DIR, name), os.path.join(VIDEOS_DIR, webm))
+                    finally:
+                        # converted or not, the H.264 file is of no use (Steam can't play it)
+                        os.remove(os.path.join(VIDEOS_DIR, name))
                     name = webm
                     _own_tree(VIDEOS_DIR)
                 title = str(gif.get("title") or "GIF").strip()[:80] or "GIF"
@@ -1952,28 +2221,6 @@ class Plugin:
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("set_playback failed")
             return {"ok": False, "error": str(err)}
-
-    async def display_info(self):
-        """Backlight and panel state, for diagnosing "display off" on a given Deck."""
-        def read(path):
-            try:
-                with open(path, encoding="ascii") as f:
-                    return f.read().strip()
-            except OSError as err:
-                return f"<{err.strerror}>"
-
-        info = {"backlight": {}, "drm": {}, "device": _detect_device(), "setting": _state["device"]}
-        for name in sorted(os.listdir(BACKLIGHT_DIR)) if os.path.isdir(BACKLIGHT_DIR) else []:
-            base = os.path.join(BACKLIGHT_DIR, name)
-            info["backlight"][name] = {
-                k: read(os.path.join(base, k))
-                for k in ("type", "brightness", "actual_brightness", "max_brightness", "bl_power")
-            }
-        drm = "/sys/class/drm"
-        for name in sorted(os.listdir(drm)) if os.path.isdir(drm) else []:
-            if any(kind in name for kind in ("eDP", "DSI", "-DP-", "HDMI")):
-                info["drm"][name] = {k: read(os.path.join(drm, name, k)) for k in ("status", "enabled", "dpms")}
-        return info
 
     async def set_display_power(self, on: bool):
         """Backlight fallback for turning the display off/on (the frontend

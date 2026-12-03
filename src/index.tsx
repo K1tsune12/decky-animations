@@ -1,4 +1,4 @@
-import { definePlugin, routerHook, toaster } from '@decky/api';
+import { definePlugin, routerHook } from '@decky/api';
 import {
   ButtonItem,
   DialogButton,
@@ -13,33 +13,20 @@ import {
 import { useEffect } from 'react';
 import { FaFilm, FaPhotoVideo } from 'react-icons/fa';
 
-import { fitsSlot, useScreensaverChoices } from './actions';
-import { refreshState, setBoomerang, setLocale, setMovie, setMovieOptions, shuffleMovies, useBackendState } from './backend';
-
-const MOVIE_FITS: MovieFit[] = ['original', 'contain', 'cover', 'stretch'];
-import { CLASSICS, classicFolder, classicName } from './classics';
-import { startClientSettings, stopClientSettings, useClientSettings } from './clientSettings';
+import { fitsSlot, toast, useScreensaverChoices } from './actions';
+import { getState, refreshState, setLocale, setMovie, setMovieOptions, setOptions, shuffleMovies, useBackendState } from './backend';
+import { startClientSettings, stopClientSettings } from './clientSettings';
 import { getLocale, initLanguage, t, useLanguage } from './i18n';
 import { MANAGER_ROUTE, ManagerPage, openManager } from './ManagerPage';
 import { setRotation } from './SettingsPanel';
 import { startAutoRandomize, stopAutoRandomize } from './autoRandomize';
 import { startScreenOffWatcher, stopScreenOffWatcher } from './screenOff';
 import { UpdateCheckButton } from './updateCheck';
-import {
-  BOUNCING_LOGO_ID,
-  SLIDESHOW_ID,
-  activateFolder,
-  folderFromId,
-  getLastActive,
-  previewScreensaver,
-  setActiveScreensaver,
-} from './steam';
-import { MOVIE_SLOTS, MovieFit } from './types';
+import { previewScreensaver } from './steam';
+import { MOVIE_FITS, MOVIE_SLOTS, MovieFit, PLUGIN_NAME } from './types';
 
-const FOLDER_PREFIX = 'folder:';
 const DEFAULT_MOVIE = '__steam__';
-
-const toast = (body: string) => toaster.toast({ title: 'Deck Animations', body });
+const REPO = 'K1tsune12/decky-animations';
 
 function QuickPanel() {
   const lang = useLanguage();
@@ -56,6 +43,13 @@ function QuickPanel() {
 
   return (
     <>
+      {state.removedOldInstalls.length > 0 && (
+        <PanelSection>
+          <PanelSectionRow>
+            <div style={{ fontSize: '12px', lineHeight: 1.4, color: '#ffc04d' }}>⚠️ {t('qam.restartDecky')}</div>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
       <PanelSection title={t('qam.screensaver')}>
         <PanelSectionRow>
           <DropdownItem
@@ -79,7 +73,7 @@ function QuickPanel() {
               label={t('common.boomerang')}
               description={t('common.boomerangDesc')}
               checked={activeEntry.boomerang}
-              onChange={(v) => setBoomerang(activeEntry.id, v).catch(fail)}
+              onChange={(v) => setOptions(activeEntry.id, { boomerang: v }).catch(fail)}
             />
           </PanelSectionRow>
         )}
@@ -162,7 +156,7 @@ function QuickPanel() {
             {t('qam.settings')}
           </ButtonItem>
         </PanelSectionRow>
-        <UpdateCheckButton repo="K1tsune12/deck-animations" pluginName="Deck Animations" lang={lang} />
+        <UpdateCheckButton repo={REPO} pluginName={PLUGIN_NAME} lang={lang} />
       </PanelSection>
     </>
   );
@@ -175,19 +169,24 @@ export default definePlugin(() => {
     .then(() => setLocale(getLocale()))
     .catch(() => {});
   startClientSettings();
-  refreshState().catch(() => {});
+  refreshState()
+    .then(() => {
+      // this version replaced an install under the old name (see _remove_old_installs)
+      if (getState().removedOldInstalls.length) toast(t('toast.oldRemoved'));
+    })
+    .catch(() => {});
   startScreenOffWatcher();
   startAutoRandomize();
 
   return {
-    name: 'Deck Animations',
+    name: PLUGIN_NAME,
     // title with a shortcut to the library on the right, like CSS Loader's header buttons
     titleView: (
       <Focusable
         className={staticClasses.Title}
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', padding: 0 }}
       >
-        <div>Deck Animations</div>
+        <div>{PLUGIN_NAME}</div>
         <DialogButton
           style={{ height: '28px', width: '40px', minWidth: 0, padding: '0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
           onClick={() => openManager('library')}

@@ -1,3 +1,6 @@
+/** The plugin's name, as Decky and its toasts show it. */
+export const PLUGIN_NAME = 'Decky Animations';
+
 /** A steamdeckrepo.com post, as slimmed down by the backend. */
 export interface RepoPost {
   id: string;
@@ -146,6 +149,10 @@ export type ClockPosition = (typeof CLOCK_POSITIONS)[number];
 export type Fit = 'contain' | 'cover' | 'none' | 'fill';
 /** Boot/suspend videos re-encoded to 16:9 for Steam's own player (TV). */
 export type MovieFit = 'original' | 'contain' | 'cover' | 'stretch';
+export const MOVIE_FITS: MovieFit[] = ['original', 'contain', 'cover', 'stretch'];
+
+/** Library id of a GIPHY GIF (the backend caps ids at 32 characters). */
+export const gifVideoId = (giphyId: string) => `gif-${giphyId}`.slice(0, 32);
 
 export type MovieSlot = 'boot' | 'suspend' | 'throbber';
 
@@ -188,6 +195,10 @@ export interface BackendState {
   shuffleFolder: string;
   screensaversDir: string;
   customDir: string;
+  /** Old installs (earlier plugin names) removed on this start: Decky needs a restart. */
+  removedOldInstalls: string[];
+  /** The language the clocks' date line uses (what the UI last sent). */
+  locale: string;
 }
 
 /** A GIPHY search result. */

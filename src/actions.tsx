@@ -22,7 +22,7 @@ import {
 } from './backend';
 import { CLASSICS, classicFolder, classicName, classicPrefix } from './classics';
 import { getClientSettings, getRealActive, holdRealActive, useClientSettings } from './clientSettings';
-import { getLocale, t, useLanguage } from './i18n';
+import { t, useLanguage } from './i18n';
 import { log } from './debug';
 import { setPreviewing } from './screenOff';
 import {
@@ -42,16 +42,17 @@ import {
   ClassicOptions,
   Fit,
   InstalledEntry,
+  MOVIE_FITS,
   MOVIE_SLOTS,
   MovieFit,
   MovieSlot,
+  PLUGIN_NAME,
   SLOT_TYPE,
 } from './types';
 
 const FITS: Fit[] = ['cover', 'contain', 'fill', 'none'];
-const MOVIE_FITS: MovieFit[] = ['original', 'contain', 'cover', 'stretch'];
 
-export const toast = (body: string) => toaster.toast({ title: 'Deck Animations', body });
+export const toast = (body: string) => toaster.toast({ title: PLUGIN_NAME, body });
 export const errorText = (err: unknown) => String((err as Error)?.message ?? err);
 
 /** Runs an action with a busy flag, reporting failures as a toast. */
@@ -93,57 +94,65 @@ export async function previewFolder(folder: string, onEnd?: () => void): Promise
   // the screen-off watcher must not treat the preview as an idle screensaver
   // (it would re-force it, and later the restored one: the rotation shows up)
   setPreviewing(true);
-  if (!(await activateFolder(folder))) {
-    setPreviewing(false);
-    previewRunning = false;
-    holdRealActive(0);
-    throw new Error(t('toast.folderNotListed'));
+  let finish: (() => void) | undefined;
+  try {
+    if (!(await activateFolder(folder))) throw new Error(t('toast.folderNotListed'));
+    let started = false;
+    let done = false;
+    const stop = onScreensaverActiveChanged((active) => {
+      if (active) started = true;
+      else if (started) finish?.();
+    });
+    finish = () => {
+      if (done) return;
+      done = true;
+      previewRunning = false;
+      stop();
+      log('preview: finish, restoring', previous, 'started', started);
+      if (previous) setActiveScreensaver(previous);
+      holdRealActive(Date.now() + PREVIEW_RESTORE_HOLD_MS);
+      onEnd?.();
+      // the "inactive" notification may still be on its way to the watcher
+      window.setTimeout(() => setPreviewing(false), PREVIEW_SETTLE_MS);
+    };
+    // force only once Steam reports the preview folder as the active screensaver,
+    // otherwise the previous one (the rotation, say) is what comes up
+    const isActive = () => folderFromId(getClientSettings()?.screensaverCurrentId ?? '') === folder;
+    const settle = async () => {
+      const t0 = Date.now();
+      while (!isActive() && Date.now() - t0 < PREVIEW_SETTLE_MS) await new Promise((r) => setTimeout(r, 50));
+      return isActive();
+    };
+    log('preview', folder, 'previous', previous);
+    let ok = await settle();
+    if (!ok) {
+      // a folder written a moment ago may not be in Steam's list yet: one more try
+      log('preview: not active after settle, retrying activate');
+      await activateFolder(folder);
+      ok = await settle();
+    }
+    if (!ok) {
+      log('preview: giving up, active is', getClientSettings()?.screensaverCurrentId);
+      throw new Error(t('toast.previewNotReady'));
+    }
+    log('preview: forcing');
+    void previewScreensaver();
+    // never leave the preview selected if it somehow didn't start
+    setTimeout(() => {
+      if (!started) finish?.();
+    }, 5000);
+  } catch (err) {
+    // whatever failed (Steam's list, a settings call), never leave previews
+    // switched off or the user's own choice untracked until the next reload
+    if (finish) finish();
+    else {
+      previewRunning = false;
+      holdRealActive(0);
+      setPreviewing(false);
+      onEnd?.();
+    }
+    throw err;
   }
-  let started = false;
-  let done = false;
-  const finish = () => {
-    if (done) return;
-    done = true;
-    previewRunning = false;
-    stop();
-    log('preview: finish, restoring', previous, 'started', started);
-    if (previous) setActiveScreensaver(previous);
-    holdRealActive(Date.now() + PREVIEW_RESTORE_HOLD_MS);
-    onEnd?.();
-    // the "inactive" notification may still be on its way to the watcher
-    window.setTimeout(() => setPreviewing(false), PREVIEW_SETTLE_MS);
-  };
-  const stop = onScreensaverActiveChanged((active) => {
-    if (active) started = true;
-    else if (started) finish();
-  });
-  // force only once Steam reports the preview folder as the active screensaver,
-  // otherwise the previous one (the rotation, say) is what comes up
-  const isActive = () => folderFromId(getClientSettings()?.screensaverCurrentId ?? '') === folder;
-  const settle = async () => {
-    const t0 = Date.now();
-    while (!isActive() && Date.now() - t0 < PREVIEW_SETTLE_MS) await new Promise((r) => setTimeout(r, 50));
-    return isActive();
-  };
-  log('preview', folder, 'previous', previous);
-  let ok = await settle();
-  if (!ok) {
-    // a folder written a moment ago may not be in Steam's list yet: one more try
-    log('preview: not active after settle, retrying activate');
-    await activateFolder(folder);
-    ok = await settle();
-  }
-  if (!ok) {
-    log('preview: giving up, active is', getClientSettings()?.screensaverCurrentId);
-    finish();
-    throw new Error(t('toast.previewNotReady'));
-  }
-  log('preview: forcing');
-  void previewScreensaver();
-  // never leave the preview selected if it somehow didn't start
-  setTimeout(() => {
-    if (!started) finish();
-  }, 5000);
 }
 
 const PREVIEW_SETTLE_MS = 1500;
@@ -411,9 +420,14 @@ export const ClassicOptionsModal: FC<{ id: string; closeModal?: () => void }> = 
 
   const cancel = () =>
     run(async () => {
-      if (JSON.stringify(state.classicOptions[id] ?? {}) !== JSON.stringify(before)) await restoreClassicOptions(id, before);
+      dropPendingCommits();
+      if (JSON.stringify(getState().classicOptions[id] ?? {}) !== JSON.stringify(before)) await restoreClassicOptions(id, before);
       closeModal?.();
     });
+  const save = () => {
+    flushPendingCommits();
+    closeModal?.();
+  };
 
   return (
     <ModalRoot closeModal={closeModal}>
@@ -440,7 +454,7 @@ export const ClassicOptionsModal: FC<{ id: string; closeModal?: () => void }> = 
             description={t('clockOpts.overlayDesc')}
             checked={!!state.classicOptions[id]?.clock}
             disabled={busy}
-            onChange={(v) => void run(() => setClassicOptions(id, { clock: v, locale: getLocale() }))}
+            onChange={(v) => void run(() => setClassicOptions(id, { clock: v }))}
           />
           {state.classicOptions[id]?.clock && (
             <>
@@ -450,10 +464,38 @@ export const ClassicOptionsModal: FC<{ id: string; closeModal?: () => void }> = 
           )}
         </>
       )}
-      <ModalFooter onCancel={() => void cancel()} onSave={() => closeModal?.()} busy={busy} />
+      <ModalFooter onCancel={() => void cancel()} onSave={save} busy={busy} />
     </ModalRoot>
   );
 };
+
+// Slider changes wait a moment before they are sent. Cancel drops the ones still
+// waiting (or they would land after its restore); Save sends them right away.
+const pendingCommits = new Map<number, () => void>();
+
+function commitLater(timer: { current?: number }, commit: () => void): void {
+  if (timer.current !== undefined) {
+    window.clearTimeout(timer.current);
+    pendingCommits.delete(timer.current);
+  }
+  const id = window.setTimeout(() => {
+    pendingCommits.delete(id);
+    commit();
+  }, 400);
+  pendingCommits.set(id, commit);
+  timer.current = id;
+}
+
+function dropPendingCommits(): void {
+  pendingCommits.forEach((_, id) => window.clearTimeout(id));
+  pendingCommits.clear();
+}
+
+function flushPendingCommits(): void {
+  const commits = [...pendingCommits.values()];
+  dropPendingCommits();
+  commits.forEach((commit) => commit());
+}
 
 const CLOCK_FONTS = ['thin', 'sans', 'serif', 'mono'] as const;
 const CLOCK_SIZES = ['s', 'm', 'l', 'xl'] as const;
@@ -479,8 +521,7 @@ const PercentSlider: FC<{ label: string; description?: string; value: number; mi
       showValue
       onChange={(v) => {
         setShown(v);
-        window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => onCommit(v), 400);
+        commitLater(timer, () => onCommit(v));
       }}
     />
   );
@@ -491,7 +532,7 @@ const ClockOptions: FC<{ id: string }> = ({ id }) => {
   const state = useBackendState();
   const [busy, run] = useBusy();
   const o = state.classicOptions[id] ?? {};
-  const set = (patch: ClassicOptions) => void run(() => setClassicOptions(id, { ...patch, locale: getLocale() }));
+  const set = (patch: ClassicOptions) => void run(() => setClassicOptions(id, patch));
   const motion = o.motion ?? 'drift';
   const position = o.position ?? 'center';
   return (
@@ -648,8 +689,7 @@ const ColorChoice: FC<{ id: string; field: 'color' | 'color2' | 'clockColor'; fa
           showValue
           onChange={(v) => {
             setHue(v);
-            window.clearTimeout(timer.current);
-            timer.current = window.setTimeout(() => void run(() => setClassicOptions(id, { [field]: hueToHex(v) })), 400);
+            commitLater(timer, () => void run(() => setClassicOptions(id, { [field]: hueToHex(v) })));
           }}
         />
       )}

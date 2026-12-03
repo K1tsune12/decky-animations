@@ -2,6 +2,7 @@
 // stay in sync without a context provider.
 
 import { call, toaster } from '@decky/api';
+
 import { useEffect, useReducer } from 'react';
 
 import {
@@ -17,6 +18,7 @@ import {
   RepoPost,
   ShuffleSettings,
   Fit,
+  PLUGIN_NAME,
 } from './types';
 
 type Result<T = {}> = ({ ok: true } & T) | { ok: false; error: string };
@@ -38,9 +40,11 @@ let state: BackendState = {
   movies: { boot: '', suspend: '', throbber: '', shuffleOnBoot: false, randomizeEveryMin: 0, lastShuffle: 0 },
   animationChangerFound: false,
   importedAnimationChanger: false,
-  shuffleFolder: 'deck-animations-rotation',
+  shuffleFolder: 'decky-animations-rotation',
   screensaversDir: '',
   customDir: '',
+  removedOldInstalls: [],
+  locale: '',
 };
 
 const listeners = new Set<() => void>();
@@ -78,7 +82,6 @@ async function mutate(route: string, ...args: any[]): Promise<BackendState> {
 
 export const install = (post: PostLike) => mutate('install', post);
 export const uninstall = (id: string) => mutate('uninstall', id);
-export const setBoomerang = (id: string, enabled: boolean) => mutate('set_options', id, { boomerang: enabled });
 export const setOptions = (
   id: string,
   patch: Partial<
@@ -92,8 +95,8 @@ export const setScreensaverFit = (fit: Fit | 'auto') => mutate('set_screensaver_
 export const resetFits = (kind: 'screensaver' | 'movie') => mutate('reset_fits', kind);
 export const setOptionsMany = (ids: string[], patch: Parameters<typeof setOptions>[1]) => mutate('set_options_many', ids, patch);
 export const uninstallMany = (ids: string[]) => mutate('uninstall_many', ids);
-/** The UI language, for the date line of clocks that have no locale of their own. */
-export const setLocale = (locale: string) => call<[string], Result<{}>>('set_locale', locale);
+/** The UI language, for the date line of the clocks. */
+export const setLocale = (locale: string) => mutate('set_locale', locale);
 
 export interface StorageInfo {
   library: Partial<Record<InstalledEntry['type'], { bytes: number; count: number }>>;
@@ -115,7 +118,6 @@ export async function clearCache(): Promise<number> {
 
 export const endPreview = () => call<[], unknown>('end_preview').catch(() => {});
 
-/** Point the preview folder at a library video; returns the folder name. */
 /** Preview folder for something online (a repo video or a GIPHY image), not in the library. */
 export async function preparePreviewMedia(url: string, kind: 'video' | 'image'): Promise<string> {
   const res = await call<[string, string], Result<{ folder: string }>>('prepare_preview_media', url, kind);
@@ -130,6 +132,7 @@ export async function preparePreviewClassic(id: string): Promise<string> {
   return res.folder;
 }
 
+/** Point the preview folder at a library video; returns the folder name. */
 export async function preparePreview(id: string): Promise<string> {
   const res = await call<[string], Result<{ folder: string }>>('prepare_preview', id);
   if (!res.ok) throw new Error(res.error);
@@ -205,7 +208,7 @@ export const setPlayback = (patch: Partial<PlaybackSettings>) => mutate('set_pla
 export const importVideo = (path: string) => mutate('import_video', path);
 export const importUrl = (url: string) => mutate('import_url', url);
 
-/** Import new videos from ~/Videos/Deck Animations. */
+/** Import new videos from ~/Videos/Decky Animations. */
 export async function scanCustomFolder(): Promise<{ added: number; skipped: string[] }> {
   const res = await call<[], Result<{ state: BackendState; added: number; skipped: string[] }>>('scan_custom_folder');
   if (!res.ok) throw new Error(res.error);
@@ -225,7 +228,7 @@ export async function loadRepo(force = false): Promise<RepoPost[]> {
   const res = await call<[boolean], Result<{ posts: RepoPost[]; stale?: boolean; error?: string }>>('get_repo', force);
   if (!res.ok) throw new Error(res.error);
   if (res.stale) {
-    toaster.toast({ title: 'Deck Animations', body: `Showing cached list: ${res.error}` });
+    toaster.toast({ title: PLUGIN_NAME, body: `Showing cached list: ${res.error}` });
   }
   repoCache = res.posts;
   return res.posts;

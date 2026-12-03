@@ -1,4 +1,3 @@
-import { FileSelectionType, openFilePicker, toaster } from '@decky/api';
 import {
   ConfirmModal,
   DialogButton,
@@ -51,19 +50,15 @@ import {
   previewMedia,
   fitsSlot,
   errorText,
-  slotsFor,
   toast,
   useAsScreensaver,
   useBusy,
 } from './actions';
 import {
-  importAnimationChanger,
-  importVideo,
   installClassic,
   installGif,
   loadRepo,
   refreshState,
-  scanCustomFolder,
   searchGifs,
   setGiphyKey,
   setMovie,
@@ -97,11 +92,11 @@ import { CSS, PostCard, PostModal } from './components';
 import { LiveArt } from './liveArt';
 import { t, useLanguage } from './i18n';
 import { FinishSection, SettingsPanel, ShuffleSection } from './SettingsPanel';
-import { ClassicOptions, Fit, GifResult, InstalledEntry, MOVIE_SLOTS, MovieFit, MovieSlot, PostLike, RepoPost } from './types';
+import { ClassicOptions, Fit, GifResult, InstalledEntry, MOVIE_FITS, MOVIE_SLOTS, MovieFit, MovieSlot, PostLike, RepoPost, gifVideoId } from './types';
 import { useClientSettings } from './clientSettings';
 import { folderFromId } from './steam';
 
-export const MANAGER_ROUTE = '/deck-animations';
+export const MANAGER_ROUTE = '/decky-animations';
 
 // Tabs by purpose: what Steam plays at boot/suspend, what becomes a screensaver,
 // then what you have (library), how it rotates, and settings.
@@ -352,12 +347,12 @@ const GifModal: FC<{ gif: GifResult; query: string; closeModal?: () => void }> =
   useLanguage();
   const state = useBackendState();
   const [busy, run] = useBusy();
-  const entry = state.installed.find((e) => e.id === `gif-${gif.id}`);
+  const entry = state.installed.find((e) => e.id === gifVideoId(gif.id));
 
   const add = (andUse: boolean) =>
     run(async () => {
       const next = await installGif({ ...gif, tags: [...gif.tags, ...(query ? [query] : [])] });
-      const added = next.installed.find((e) => e.id === `gif-${gif.id}`);
+      const added = next.installed.find((e) => e.id === gifVideoId(gif.id));
       if (andUse && added) await useAsScreensaver(added);
       else toast(t('gifs.added'));
       closeModal?.();
@@ -433,19 +428,24 @@ const GifsTab: FC = () => {
   const [link, setLink] = useState('');
   const [linkBusy, runLink] = useBusy();
   const searchTimer = useRef<number>();
+  // a slow answer to an older search must not replace a newer one
+  const searchSeq = useRef(0);
+  useEffect(() => () => window.clearTimeout(searchTimer.current), []);
   const installedIds = useMemo(() => new Set(state.installed.map((e) => e.id)), [state.installed]);
 
   const search = async (q: string, offset: number) => {
+    const seq = ++searchSeq.current;
     setLoading(true);
     setError('');
     try {
       const res = await searchGifs(q, offset);
+      if (seq !== searchSeq.current) return;
       setGifs((prev) => (offset ? [...prev, ...res.gifs] : res.gifs));
       setTotal(res.total);
     } catch (err) {
-      setError(errorText(err));
+      if (seq === searchSeq.current) setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (seq === searchSeq.current) setLoading(false);
     }
   };
 
@@ -519,7 +519,7 @@ const GifsTab: FC = () => {
             {gifs.map((gif) => (
               <Focusable key={gif.id} className="dss-gif" onActivate={() => showModal(<GifModal gif={gif} query={query.trim()} />)}>
                 <img src={gif.thumbnail} loading="lazy" />
-                {installedIds.has(`gif-${gif.id}`) && <span className="dss-tag dss-installed">{t('gifs.addedTag')}</span>}
+                {installedIds.has(gifVideoId(gif.id)) && <span className="dss-tag dss-installed">{t('gifs.addedTag')}</span>}
               </Focusable>
             ))}
           </Focusable>
@@ -543,7 +543,6 @@ const GifsTab: FC = () => {
 
 // ---------------------------------------------------------------- library
 
-const VIDEO_EXTENSIONS = ['webm', 'mp4', 'm4v'];
 const LIBRARY_PAGE = 40;
 const TOP_TAGS = 24;
 
@@ -633,12 +632,6 @@ const matchesQuery = (i: LibItem, q: string, c: LibContext) => {
   const text = searchText(i, c);
   return words.every((w) => text.includes(w));
 };
-
-type BadgeKind = InstalledEntry['type'] | 'classic' | 'ss' | 'slot' | 'muted' | 'tag';
-
-const Badge: FC<{ kind: BadgeKind; children: React.ReactNode }> = ({ kind, children }) => (
-  <span className={`dss-badge dss-badge-${kind}`}>{children}</span>
-);
 
 /** Plural, for counts ("3 GIFs"). */
 const KIND_LABEL = (k: ItemKind) => (k === 'clock' ? t('oled.clocks') : k === 'oled' ? 'OLED' : t(`filter.${k}`));
@@ -1034,10 +1027,11 @@ const CONFIRM_LIST = 12;
 /** The global boot/suspend size, for the "Default (…)" label. */
 const useBackendStateFit = () => getState().movies.fit ?? 'original';
 
-const VIEW_KEY = 'deck-animations-library-view';
+const VIEW_KEY = 'decky-animations-library-view';
+const OLD_VIEW_KEY = 'deck-animations-library-view'; // before the rename
 let libView: 'list' | 'grid' = (() => {
   try {
-    return localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list';
+    return (localStorage.getItem(VIEW_KEY) ?? localStorage.getItem(OLD_VIEW_KEY)) === 'grid' ? 'grid' : 'list';
   } catch {
     return 'list';
   }
@@ -1254,7 +1248,6 @@ const MovieSlotRow: FC<{ slot: MovieSlot }> = ({ slot }) => {
 };
 
 
-const MOVIE_FITS: MovieFit[] = ['original', 'contain', 'cover', 'stretch'];
 
 /** Steam's own player crops a 16:10 video on a 16:9 TV: re-encode the chosen ones. */
 const MovieFitRow: FC = () => {
