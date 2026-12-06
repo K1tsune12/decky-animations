@@ -266,13 +266,38 @@ export async function setPanelPower(on: boolean): Promise<boolean> {
 // method, so a handler can take a request over and keep the Deck awake.
 interface SuspendStore {
   InitiateSleep(suppressActualSuspend?: boolean): void;
+  /** How long Steam shows its suspend video before it suspends: set when the
+   *  request starts (0 outside the gamepad UI), read once its prepare is done. */
+  m_nSuspendSleepMS?: number;
 }
 
-/** Run `handler` on every suspend request; returning true swallows it. */
-export function interceptSuspend(handler: () => boolean): () => void {
-  const store: SuspendStore | undefined = findModuleExport(
-    (e: any) => typeof e?.InitiateSleep === 'function' && typeof e?.OnSuspendRequest === 'function' && 'm_cSuspendBlockers' in e,
-  );
+let suspendStore: SuspendStore | null | undefined;
+
+function getSuspendStore(): SuspendStore | undefined {
+  if (suspendStore === undefined) {
+    suspendStore =
+      findModuleExport(
+        (e: any) => typeof e?.InitiateSleep === 'function' && typeof e?.OnSuspendRequest === 'function' && 'm_cSuspendBlockers' in e,
+      ) ?? null;
+  }
+  return suspendStore ?? undefined;
+}
+
+/** Steam gives its suspend video only ~0.9 s, then suspends: a longer video
+ *  is cut and its frozen frame is what you see on waking. Make the running
+ *  request wait `ms` instead. Never shortens it, and leaves it alone when
+ *  Steam shows no suspend video at all (0). */
+export function holdSuspendFor(ms: number): void {
+  const store = getSuspendStore();
+  const current = store?.m_nSuspendSleepMS;
+  if (!store || typeof current !== 'number' || current <= 0 || ms <= current) return;
+  store.m_nSuspendSleepMS = ms;
+}
+
+/** Run `handler` on every suspend request; returning true swallows it.
+ *  `after` runs once Steam has taken a request it didn't swallow. */
+export function interceptSuspend(handler: () => boolean, after?: () => void): () => void {
+  const store = getSuspendStore();
   if (!store) {
     console.warn('[decky-animations] SuspendResumeStore not found');
     return () => {};
@@ -284,7 +309,13 @@ export function interceptSuspend(handler: () => boolean): () => void {
     } catch (err) {
       console.warn('[decky-animations] suspend handler failed', err);
     }
-    if (!swallow) Object.getPrototypeOf(store).InitiateSleep.apply(this, args);
+    if (swallow) return;
+    Object.getPrototypeOf(store).InitiateSleep.apply(this, args);
+    try {
+      after?.();
+    } catch (err) {
+      console.warn('[decky-animations] suspend follow-up failed', err);
+    }
   };
   store.InitiateSleep = patched;
   return () => {

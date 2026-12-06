@@ -1,6 +1,6 @@
 {
   "name": "decky-animations",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Boot, suspend and screensaver animations for the Steam Deck: steamdeckrepo videos, GIFs, clocks, OLED art and live classics",
   "type": "module",
   "scripts": {

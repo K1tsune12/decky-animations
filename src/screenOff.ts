@@ -23,6 +23,7 @@ import { log } from './debug';
 import { getState, setDisplayPower } from './backend';
 import {
   folderFromId,
+  holdSuspendFor,
   interceptSuspend,
   isScreensaverActive,
   onScreensaverActiveChanged,
@@ -42,6 +43,8 @@ const MARGIN_MS = 1500; // fade-out + seek slack
 const RESUME_GRACE_MS = 8000; // no screensaver this soon after waking up
 const SLEEP_GAP_MS = 20000; // a timer this late means the Deck was asleep
 const IDLE_SUSPEND_SLACK_MS = 5000; // a suspend this close to the idle timeout is the idle timer
+const SUSPEND_VIDEO_SLACK_MS = 250; // the panel fades out a moment after Steam's wait ends
+const SUSPEND_VIDEO_MAX_MS = 5000; // never hold a suspend longer than this
 
 let pollTimer: number | undefined;
 let menuTimer: number | undefined;
@@ -187,7 +190,19 @@ function reforce(): void {
 
 const justWoke = () => Date.now() - resumedAt < RESUME_GRACE_MS;
 
+/** Let Steam play the chosen suspend video to the end before it suspends
+ *  (it waits ~0.9 s on its own). Steam's default video is left alone. */
+function holdForSuspendVideo(): void {
+  const { movies, installed } = getState();
+  if (!movies.suspend) return;
+  const entry = installed.find((e) => e.id === movies.suspend);
+  const seconds = entry ? entry.videoDuration || entry.duration || 0 : 0;
+  if (seconds > 0) holdSuspendFor(Math.min(Math.round(seconds * 1000) + SUSPEND_VIDEO_SLACK_MS, SUSPEND_VIDEO_MAX_MS));
+}
+
 function onSuspend(): void {
+  // Steam may reset its wait while preparing: ours runs after its own handler
+  holdForSuspendVideo();
   if (suspending) return;
   suspending = true;
   window.clearTimeout(offTimer);
@@ -270,7 +285,7 @@ export function startScreenOffWatcher(): void {
     console.warn('[decky-animations] suspend hooks unavailable', err);
   }
   try {
-    stopIntercept = interceptSuspend(onSuspendRequest);
+    stopIntercept = interceptSuspend(onSuspendRequest, holdForSuspendVideo);
   } catch (err) {
     console.warn('[decky-animations] power button handling unavailable', err);
   }
