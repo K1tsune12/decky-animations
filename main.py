@@ -875,13 +875,12 @@ async def _fitted_movie(video_id, fit):
 
 
 # On a TV the first picture of a boot switches the display to its mode, and the
-# HDMI link takes seconds to come up, and how many varies a lot (4 to 8 s on the
-# PS5 at 4K120): the start of the boot video played to a dark screen with only
-# its sound. Where the kernel reports the link (the PS5's VERDE bridge), the
-# frontend holds the video at its start until the link is up (see
-# boot_video_hold). The first boot video of each system boot also gets this
-# much black and silence in front, for the TV to show the picture once the link
-# is up, and as the only help on displays that report nothing.
+# display takes seconds to show it, and how many varied from boot to boot on the
+# PS5: the start of the boot video played to a dark screen with only its sound.
+# The first boot video of each system boot gets this much black and silence in
+# front. Where the kernel reports the HDMI link (the PS5's VERDE bridge), the
+# frontend also holds the video in that black for a while (src/bootHold.ts);
+# elsewhere the lead-in is the only help.
 BOOT_LEAD_SEC = 2.0
 # back to the plain video once Steam's startup is surely over (a Steam restart
 # keeps the display mode, so it needs no lead-in)
