@@ -874,10 +874,11 @@ async def _fitted_movie(video_id, fit):
 
 
 # On a TV the first picture of a boot switches the display to its mode, and the
-# HDMI link takes a couple of seconds to come up: the start of the boot video
-# played to a dark screen with only its sound. So the first boot video of each
-# system boot gets this much black and silence in front of it.
-BOOT_LEAD_SEC = 2.5
+# HDMI link takes a few seconds to come up (3 to 4 s on the PS5 at 4K120): the
+# start of the boot video played to a dark screen with only its sound. So the
+# first boot video of each system boot gets this much black and silence in front
+# of it; most of it passes while the TV is still switching modes.
+BOOT_LEAD_SEC = 5.0
 # back to the plain video once Steam's startup is surely over (a Steam restart
 # keeps the display mode, so it needs no lead-in)
 BOOT_LEAD_HOLD_SEC = 120
