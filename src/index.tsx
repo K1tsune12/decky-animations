@@ -20,6 +20,7 @@ import { getLocale, initLanguage, t, useLanguage } from './i18n';
 import { MANAGER_ROUTE, ManagerPage, openManager } from './ManagerPage';
 import { setRotation } from './SettingsPanel';
 import { startAutoRandomize, stopAutoRandomize } from './autoRandomize';
+import { startMovieFrame, stopMovieFrame } from './movieFrame';
 import { startScreenOffWatcher, stopScreenOffWatcher } from './screenOff';
 import { UpdateCheckButton } from './updateCheck';
 import { previewScreensaver } from './steam';
@@ -177,6 +178,7 @@ export default definePlugin(() => {
     .catch(() => {});
   startScreenOffWatcher();
   startAutoRandomize();
+  startMovieFrame();
 
   return {
     name: PLUGIN_NAME,
@@ -200,6 +202,7 @@ export default definePlugin(() => {
     onDismount() {
       stopScreenOffWatcher();
       stopAutoRandomize();
+      stopMovieFrame();
       stopClientSettings();
       routerHook.removeRoute(MANAGER_ROUTE);
     },

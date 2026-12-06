@@ -873,6 +873,80 @@ async def _fitted_movie(video_id, fit):
     return dest
 
 
+# On a TV the first picture of a boot switches the display to its mode, and the
+# HDMI link takes a couple of seconds to come up: the start of the boot video
+# played to a dark screen with only its sound. So the first boot video of each
+# system boot gets this much black and silence in front of it.
+BOOT_LEAD_SEC = 2.5
+# back to the plain video once Steam's startup is surely over (a Steam restart
+# keeps the display mode, so it needs no lead-in)
+BOOT_LEAD_HOLD_SEC = 120
+
+
+def _movie_fit(entry):
+    """A video's boot/suspend size: its own choice, else the global one."""
+    if entry.get("movieFit") in MOVIE_FITS:
+        return entry["movieFit"]
+    return _state["movies"].get("fit", "original")
+
+
+def _lead_path(video_id, fit):
+    return os.path.join(MOVIES_CACHE, f"{video_id}.{fit}.lead.webm")
+
+
+def _fresh_lead(video_id, fit, base):
+    """The cached lead-in version of `base`, or None if it is missing or stale."""
+    dest = _lead_path(video_id, fit)
+    if os.path.exists(dest) and os.path.getmtime(dest) >= os.path.getmtime(base):
+        return dest
+    return None
+
+
+async def _lead_movie(video_id, fit, base):
+    """`base` (the boot video as Steam would play it) with BOOT_LEAD_SEC of black
+    and silence in front, cached next to the other re-encodes."""
+    _make_dir(MOVIES_CACHE, ours=True)
+    dest = _fresh_lead(video_id, fit, base)
+    if dest:
+        return dest
+    dest = _lead_path(video_id, fit)
+    decky.logger.info(f"adding a {BOOT_LEAD_SEC} s lead-in to {video_id} for the first boot on a TV")
+    ms = int(BOOT_LEAD_SEC * 1000)
+    await _ffmpeg_to_webm(
+        ["-i", base, "-vf", f"tpad=start_duration={BOOT_LEAD_SEC}:color=black", "-af", f"adelay={ms}:all=1",
+         "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "5",
+         "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"],
+        dest,
+    )
+    _own_tree(MOVIES_CACHE)
+    return dest
+
+
+_lead_task = None
+
+
+def _prepare_boot_lead(video_id, fit, base):
+    """Build the lead-in version of the current boot video in the background,
+    ready for the next boot (one at a time; a newer pick waits its turn)."""
+    global _lead_task
+    if not _FFMPEG or _device_kind() != "tv" or _fresh_lead(video_id, fit, base):
+        return
+    previous = _lead_task
+
+    async def run():
+        if previous is not None:
+            try:
+                await previous
+            except BaseException:  # pylint: disable=broad-except
+                pass
+        try:
+            await _lead_movie(video_id, fit, base)
+        except Exception:  # pylint: disable=broad-except
+            decky.logger.exception(f"could not add the boot lead-in to {video_id}")
+
+    _lead_task = asyncio.get_running_loop().create_task(run())
+
+
 def _patch_entry(video_id, patch):
     """Apply per-video options to one entry and resync its screensaver folder."""
     entry = _state["installed"][video_id]
@@ -912,6 +986,9 @@ def _uninstall_entry(video_id):
             cached = os.path.join(MOVIES_CACHE, f"{video_id}.{fit}.webm")
             if os.path.lexists(cached):
                 os.remove(cached)
+        for fit in MOVIE_FITS:
+            if os.path.lexists(_lead_path(video_id, fit)):
+                os.remove(_lead_path(video_id, fit))
     for slot in MOVIE_FILES:
         if _state["movies"][slot] == video_id:
             _state["movies"][slot] = ""
@@ -1022,9 +1099,11 @@ def _our_link(path):
 _movies_lock = asyncio.Lock()
 
 
-async def _apply_movies():
+async def _apply_movies(boot_lead=False):
     """Point Steam's movie overrides at the chosen library videos. Only ever
-    replaces symlinks; a real file someone put there is kept as *.orig."""
+    replaces symlinks; a real file someone put there is kept as *.orig.
+    boot_lead: the boot slot gets its lead-in version, if one is ready."""
+    lead_job = None
     async with _movies_lock:
         _make_dir(MOVIES_DIR)
         default_fit = _state["movies"].get("fit", "original")
@@ -1046,6 +1125,12 @@ async def _apply_movies():
                     target = await _fitted_movie(video_id, fit)
                 except Exception:  # pylint: disable=broad-except
                     decky.logger.exception(f"could not re-encode {video_id} for the {slot} slot; using the original")
+            if slot == "boot":
+                lead = _fresh_lead(video_id, fit, target)
+                if boot_lead and lead:
+                    target = lead
+                elif not boot_lead and not lead:
+                    lead_job = (video_id, fit, target)
             if os.path.lexists(path) and not os.path.islink(path):
                 _keep_real_file(path)
             # the new link replaces the old one in one step: the slot is never empty
@@ -1056,6 +1141,8 @@ async def _apply_movies():
                 os.lchown(tmp, st.st_uid, st.st_gid)
             os.replace(tmp, path)
         _own_tree(MOVIES_DIR)
+    if lead_job:
+        _prepare_boot_lead(*lead_job)
 
 
 def _restore_movie_slots():
@@ -1212,6 +1299,10 @@ def _cache_files():
                 files.append(path)
     if os.path.isdir(MOVIES_CACHE):
         in_use = {os.path.realpath(os.path.join(MOVIES_DIR, n)) for n in MOVIE_FILES.values()}
+        # so is the lead-in the next boot will play
+        boot = _state["installed"].get(_state["movies"].get("boot", ""))
+        if boot:
+            in_use.add(os.path.realpath(_lead_path(boot["id"], _movie_fit(boot))))
         for name in os.listdir(MOVIES_CACHE):
             path = os.path.join(MOVIES_CACHE, name)
             if name.endswith(".webm") and not name.startswith(".") and os.path.realpath(path) not in in_use:
@@ -1414,15 +1505,36 @@ class Plugin:
         # reload (Decky restarts plugins on updates and its own restarts)
         try:
             boot_id = _boot_id()
-            if _state["movies"]["shuffleOnBoot"] and boot_id != _state["lastBootId"]:
-                _shuffle_movies()
+            first_start = boot_id != _state["lastBootId"]
             _state["lastBootId"] = boot_id
-            await _apply_movies()
+            if first_start and _device_kind() == "tv":
+                # the boot video picked last session, whose lead-in is ready; the
+                # new pick comes after Steam's startup, for the next boot
+                await _apply_movies(boot_lead=True)
+                self._startup_task = asyncio.get_running_loop().create_task(self._after_first_startup())
+            else:
+                if _state["movies"]["shuffleOnBoot"] and first_start:
+                    _shuffle_movies()
+                await _apply_movies()
             _save_state()
         except Exception:  # pylint: disable=broad-except
             decky.logger.exception("failed to apply boot/suspend videos")
         self._convert_task = asyncio.get_running_loop().create_task(self._convert_gifs())
         decky.logger.info("Decky Animations backend loaded")
+
+    async def _after_first_startup(self):
+        """TV, first start of a boot: once Steam's startup is over, drop the
+        lead-in (a Steam restart needs none) and do the boot shuffle."""
+        try:
+            await asyncio.sleep(BOOT_LEAD_HOLD_SEC)
+            if _state["movies"]["shuffleOnBoot"]:
+                _shuffle_movies()
+            await _apply_movies()
+            _save_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pylint: disable=broad-except
+            decky.logger.exception("failed to re-apply the boot video after startup")
 
     async def _convert_gifs(self):
         """GIFs saved as MP4 by versions before 0.14.1 play black (no H.264 in Steam):
@@ -1458,13 +1570,13 @@ class Plugin:
             decky.logger.info(f"converted {done} GIF(s) from mp4 to webm")
 
     async def _unload(self):
-        task = getattr(self, "_convert_task", None)
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # pylint: disable=broad-except
-                pass
+        for task in (getattr(self, "_convert_task", None), getattr(self, "_startup_task", None), _lead_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # pylint: disable=broad-except
+                    pass
         if os.path.exists(_DISPLAY_OFF_FLAG):
             try:
                 _set_backlight(True)
