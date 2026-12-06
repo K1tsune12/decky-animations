@@ -9,6 +9,7 @@ so it costs no extra disk space.
 """
 
 import asyncio
+import errno
 import hashlib
 import html
 import json
@@ -874,11 +875,14 @@ async def _fitted_movie(video_id, fit):
 
 
 # On a TV the first picture of a boot switches the display to its mode, and the
-# HDMI link takes a few seconds to come up (3 to 4 s on the PS5 at 4K120): the
-# start of the boot video played to a dark screen with only its sound. So the
-# first boot video of each system boot gets this much black and silence in front
-# of it; most of it passes while the TV is still switching modes.
-BOOT_LEAD_SEC = 5.0
+# HDMI link takes seconds to come up, and how many varies a lot (4 to 8 s on the
+# PS5 at 4K120): the start of the boot video played to a dark screen with only
+# its sound. Where the kernel reports the link (the PS5's VERDE bridge), the
+# frontend holds the video at its start until the link is up (see
+# boot_video_hold). The first boot video of each system boot also gets this
+# much black and silence in front, for the TV to show the picture once the link
+# is up, and as the only help on displays that report nothing.
+BOOT_LEAD_SEC = 2.0
 # back to the plain video once Steam's startup is surely over (a Steam restart
 # keeps the display mode, so it needs no lead-in)
 BOOT_LEAD_HOLD_SEC = 120
@@ -924,6 +928,43 @@ async def _lead_movie(video_id, fit, base):
 
 
 _lead_task = None
+
+
+def _kernel_messages():
+    """The kernel log as it stands (the backend runs as root)."""
+    out = []
+    fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        while True:
+            try:
+                record = os.read(fd, 8192)
+            except BlockingIOError:
+                break
+            except OSError as err:
+                if err.errno == errno.EPIPE:  # a record was overwritten while reading
+                    continue
+                raise
+            if not record:
+                break
+            message = record.decode("utf-8", "replace").partition(";")[2]
+            out.append(message.split("\n", 1)[0])
+    finally:
+        os.close(fd)
+    return out
+
+
+def _hdmi_link_state():
+    """"up" or "down" for the PS5's VERDE HDMI bridge, None where the kernel
+    does not report the link."""
+    state = None
+    for message in _kernel_messages():
+        if "HDMI IC Type [VERDE]" in message and state is None:
+            state = "down"
+        elif "over VERDE FRL" in message:
+            state = "down"  # a mode set: the link trains again
+        elif "VERDE FRL link up" in message:
+            state = "up"
+    return state
 
 
 def _prepare_boot_lead(video_id, fit, base):
@@ -1512,6 +1553,7 @@ class Plugin:
                 # the boot video picked last session, whose lead-in is ready; the
                 # new pick comes after Steam's startup, for the next boot
                 await _apply_movies(boot_lead=True)
+                self._boot_hold = True
                 self._startup_task = asyncio.get_running_loop().create_task(self._after_first_startup())
             else:
                 if _state["movies"]["shuffleOnBoot"] and first_start:
@@ -1892,6 +1934,32 @@ class Plugin:
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("prepare_preview_classic failed")
             return {"ok": False, "error": str(err)}
+
+    async def boot_video_hold(self):
+        """Asked once by the frontend at load: should it hold the boot video
+        until the HDMI link is up? Only on the first start of a system boot on a
+        TV whose link the kernel reports."""
+        hold = getattr(self, "_boot_hold", False)
+        self._boot_hold = False
+        if not hold:
+            return {"hold": False}
+        try:
+            state = _hdmi_link_state()
+        except Exception:  # pylint: disable=broad-except
+            decky.logger.exception("could not read the kernel log")
+            state = None
+        decky.logger.info(f"boot video hold: HDMI link {state or 'not reported'}")
+        return {"hold": state == "down"}
+
+    async def hdmi_link_up(self):
+        try:
+            return _hdmi_link_state() != "down"
+        except Exception:  # pylint: disable=broad-except
+            return True
+
+    async def log_frontend(self, message: str):
+        decky.logger.info(f"frontend: {str(message)[:300]}")
+        return True
 
     async def end_preview(self):
         """Remove the preview folder so it doesn't linger in Steam's list."""

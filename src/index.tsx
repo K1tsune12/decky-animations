@@ -20,6 +20,7 @@ import { getLocale, initLanguage, t, useLanguage } from './i18n';
 import { MANAGER_ROUTE, ManagerPage, openManager } from './ManagerPage';
 import { setRotation } from './SettingsPanel';
 import { startAutoRandomize, stopAutoRandomize } from './autoRandomize';
+import { startBootHold, stopBootHold } from './bootHold';
 import { startMovieFrame, stopMovieFrame } from './movieFrame';
 import { startScreenOffWatcher, stopScreenOffWatcher } from './screenOff';
 import { UpdateCheckButton } from './updateCheck';
@@ -164,6 +165,8 @@ function QuickPanel() {
 }
 
 export default definePlugin(() => {
+  // first, so it catches Steam's boot video as early as it can
+  void startBootHold();
   routerHook.addRoute(MANAGER_ROUTE, ManagerPage);
   // the clocks' date line follows the UI language
   initLanguage()
@@ -203,6 +206,7 @@ export default definePlugin(() => {
       stopScreenOffWatcher();
       stopAutoRandomize();
       stopMovieFrame();
+      stopBootHold();
       stopClientSettings();
       routerHook.removeRoute(MANAGER_ROUTE);
     },
