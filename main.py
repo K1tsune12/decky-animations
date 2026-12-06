@@ -928,6 +928,8 @@ async def _lead_movie(video_id, fit, base):
 
 
 _lead_task = None
+# the boot slot plays a lead-in version right now (set by _apply_movies)
+_boot_lead_active = False
 
 
 def _kernel_messages():
@@ -1145,6 +1147,7 @@ async def _apply_movies(boot_lead=False):
     """Point Steam's movie overrides at the chosen library videos. Only ever
     replaces symlinks; a real file someone put there is kept as *.orig.
     boot_lead: the boot slot gets its lead-in version, if one is ready."""
+    global _boot_lead_active  # pylint: disable=global-statement
     lead_job = None
     async with _movies_lock:
         _make_dir(MOVIES_DIR)
@@ -1169,6 +1172,7 @@ async def _apply_movies(boot_lead=False):
                     decky.logger.exception(f"could not re-encode {video_id} for the {slot} slot; using the original")
             if slot == "boot":
                 lead = _fresh_lead(video_id, fit, target)
+                _boot_lead_active = bool(boot_lead and lead)
                 if boot_lead and lead:
                     target = lead
                 elif not boot_lead and not lead:
@@ -1948,8 +1952,8 @@ class Plugin:
         except Exception:  # pylint: disable=broad-except
             decky.logger.exception("could not read the kernel log")
             state = None
-        decky.logger.info(f"boot video hold: HDMI link {state or 'not reported'}")
-        return {"hold": state == "down"}
+        decky.logger.info(f"boot video hold: HDMI link {state or 'not reported'}, lead-in {_boot_lead_active}")
+        return {"hold": state == "down", "leadSec": BOOT_LEAD_SEC if _boot_lead_active else 0}
 
     async def hdmi_link_up(self):
         try:

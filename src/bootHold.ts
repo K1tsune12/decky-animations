@@ -2,13 +2,18 @@
 // link takes 4 to 8 seconds to come up, while Steam's boot video is already
 // playing: it reached the screen nearly over. Where the kernel reports the link
 // (the PS5), this holds the boot video at its start until the link is up, then
-// plays it from the beginning. Steam ends the boot video when it finishes, or
-// after 30 s, so the hold is capped.
+// plays it from the beginning. The hold keeps the video running through its
+// black, silent lead-in, back to 0 before the picture starts: on the PS5 the
+// display seemed to switch modes only once frames were coming (with the video
+// paused, it switched 2 s after the hold gave up). Without a lead-in it can
+// only pause. Steam ends the boot video when it
+// finishes, or after 30 s, so the hold is capped.
 
 import { call } from '@decky/api';
 
 const FIND_MS = 20000; // the plugin can load before Steam's window and video exist
-const MAX_HOLD_MS = 12000;
+const MAX_HOLD_MS = 15000;
+const REWIND_MARGIN_S = 0.5; // back to 0 this long before the lead-in ends
 const TICK_MS = 150;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -31,8 +36,9 @@ let cancelled = false;
 export async function startBootHold(): Promise<void> {
   cancelled = false;
   let hold = false;
+  let leadSec = 0;
   try {
-    hold = (await call<[], { hold: boolean }>('boot_video_hold')).hold;
+    ({ hold, leadSec = 0 } = await call<[], { hold: boolean; leadSec?: number }>('boot_video_hold'));
   } catch {
     return;
   }
@@ -51,17 +57,25 @@ export async function startBootHold(): Promise<void> {
   }
   log(`video found after ${Date.now() - start} ms at ${videos[0].currentTime.toFixed(2)} s`);
 
+  const loop = leadSec > REWIND_MARGIN_S + 0.5;
   const held = new Set<HTMLVideoElement>();
   const keepPaused = (e: Event) => (e.target as HTMLVideoElement).pause();
   const holdAll = () => {
     for (const v of bootVideos()) {
-      if (held.has(v)) continue;
-      held.add(v);
-      v.addEventListener('play', keepPaused);
-      v.pause();
-      v.currentTime = 0;
+      if (!held.has(v)) {
+        held.add(v);
+        if (!loop) {
+          v.addEventListener('play', keepPaused);
+          v.pause();
+        }
+        v.currentTime = 0;
+      } else if (loop && v.currentTime > leadSec - REWIND_MARGIN_S) {
+        v.currentTime = 0;
+      }
     }
   };
+  // the rewind must not wait for the backend's answer
+  const rewind = loop ? setInterval(holdAll, 100) : undefined;
 
   const holdStart = Date.now();
   let up = false;
@@ -75,13 +89,14 @@ export async function startBootHold(): Promise<void> {
     if (up) break;
     await sleep(TICK_MS);
   }
+  if (rewind !== undefined) clearInterval(rewind);
   for (const v of held) {
     v.removeEventListener('play', keepPaused);
     if (!v.isConnected) continue;
     v.currentTime = 0;
     v.play().catch(() => {});
   }
-  log(`released after ${Date.now() - holdStart} ms (${up ? 'link up' : 'gave up'})`);
+  log(`released after ${Date.now() - holdStart} ms (${up ? 'link up' : 'gave up'}, ${loop ? 'looped the lead-in' : 'paused'})`);
 }
 
 export function stopBootHold(): void {
