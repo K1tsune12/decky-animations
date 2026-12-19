@@ -1,7 +1,7 @@
 // Bridges to SteamUI's native screensaver support.
 //
-// - The Screensaver service (webpack module exporting GetLocalScreensavers /
-//   ForceScreensaver) lists user folders and starts a preview.
+// - The Screensaver service (GetLocalScreensavers / ForceScreensaver) lists
+//   user folders and starts a preview.
 // - The active screensaver is the client setting `screensaver_current_id`
 //   (CMsgClientSettings field 16004, a string). SteamUI writes settings with
 //   SteamClient.Settings.SetSetting(base64 of a CMsgClientSettings holding just
@@ -44,17 +44,47 @@ interface ScreensaverService {
   RegisterForNotifyActiveStateChanged?(handler: (msg: any) => number): { unregister(): void } | undefined;
 }
 
-let service: ScreensaverService | null | undefined;
+/** A SteamUI object found by its shape. The webpack client exported Steam's
+ *  services from its modules; the ESM client (December 2026) keeps them as
+ *  variables inside its chunks, which Decky 4 searches with DFL.findVar. */
+function findSteamObject<T>(filter: (e: any) => boolean): T | null {
+  const safe = (e: any) => {
+    try {
+      return filter(e);
+    } catch {
+      return false;
+    }
+  };
+  let found: any;
+  try {
+    found = findModuleExport(safe);
+  } catch {
+    found = undefined;
+  }
+  const findVar = (window as any).DFL?.findVar;
+  if (!found && typeof findVar === 'function') {
+    try {
+      found = findVar(safe);
+    } catch {
+      found = undefined;
+    }
+  }
+  return found ?? null;
+}
+
+let service: ScreensaverService | null = null;
+let serviceWarned = false;
 
 function getService(): ScreensaverService | null {
-  if (service === undefined) {
-    service =
-      findModuleExport(
-        (e: any) => typeof e?.GetLocalScreensavers === 'function' && typeof e?.ForceScreensaver === 'function',
-      ) ?? null;
-    if (!service) console.warn('[decky-screensavers] Screensaver service not found');
+  // only a find is kept: a miss is tried again on the next call
+  service ??= findSteamObject<ScreensaverService>(
+    (e) => typeof e?.GetLocalScreensavers === 'function' && typeof e?.ForceScreensaver === 'function',
+  );
+  if (!service && !serviceWarned) {
+    serviceWarned = true;
+    console.warn('[decky-screensavers] Screensaver service not found');
   }
-  return service ?? null;
+  return service;
 }
 
 /** Folder name for a user screensaver id ("uioverride-<form-encoded name>"). */
@@ -240,17 +270,18 @@ interface GamescopeService {
   SetDisplayPowerState(req: { estate: number }): Promise<any>;
 }
 
-let gamescope: GamescopeService | null | undefined;
+let gamescope: GamescopeService | null = null;
+let gamescopeWarned = false;
 
 function getGamescope(): GamescopeService | null {
-  if (gamescope === undefined) {
-    gamescope =
-      findModuleExport(
-        (e: any) => typeof e?.SetDisplayPowerState === 'function' && typeof e?.GetState === 'function',
-      ) ?? null;
-    if (!gamescope) console.warn('[decky-animations] Gamescope service not found');
+  gamescope ??= findSteamObject<GamescopeService>(
+    (e) => typeof e?.SetDisplayPowerState === 'function' && typeof e?.GetState === 'function',
+  );
+  if (!gamescope && !gamescopeWarned) {
+    gamescopeWarned = true;
+    console.warn('[decky-animations] Gamescope service not found');
   }
-  return gamescope ?? null;
+  return gamescope;
 }
 
 /** Switch the panel off/on through gamescope. False if that isn't available. */
@@ -271,15 +302,16 @@ interface SuspendStore {
   m_nSuspendSleepMS?: number;
 }
 
-let suspendStore: SuspendStore | null | undefined;
+let suspendStore: SuspendStore | null = null;
+
+function isSuspendStore(e: any): boolean {
+  return typeof e?.InitiateSleep === 'function' && typeof e?.OnSuspendRequest === 'function' && 'm_cSuspendBlockers' in e;
+}
 
 function getSuspendStore(): SuspendStore | undefined {
-  if (suspendStore === undefined) {
-    suspendStore =
-      findModuleExport(
-        (e: any) => typeof e?.InitiateSleep === 'function' && typeof e?.OnSuspendRequest === 'function' && 'm_cSuspendBlockers' in e,
-      ) ?? null;
-  }
+  // the ESM client also puts the store on window
+  const global = (window as any).SuspendResumeStore;
+  suspendStore ??= isSuspendStore(global) ? global : findSteamObject<SuspendStore>(isSuspendStore);
   return suspendStore ?? undefined;
 }
 
