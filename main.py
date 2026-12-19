@@ -262,10 +262,19 @@ def _check_home(path):
         raise RuntimeError(f"refusing to write outside the home folder: {path}")
 
 
+# Steam makes ~/.steam/root (a link to its install) on its first run. Creating
+# a folder under it before that would make it a real folder, and Steam's later
+# `ln -sfn` would then nest its link inside it, leaving Steam's own files out of
+# reach (seen with Animation Changer, upstream issue #92).
+_STEAM_ROOT = os.path.join(decky.DECKY_USER_HOME, ".steam", "root")
+
+
 def _make_dir(path, ours=False):
     """mkdir -p for a folder the plugin writes into, refused if it really sits
     outside the home. ours: a folder only the plugin makes (a screensaver
     folder), where a symlink can only be planted, so it is removed first."""
+    if path.startswith(_STEAM_ROOT + os.sep) and not os.path.lexists(_STEAM_ROOT):
+        raise RuntimeError("Steam has not set up ~/.steam/root yet; trying again later")
     if ours and os.path.islink(path):
         os.remove(path)
     os.makedirs(path, exist_ok=True)
