@@ -1,6 +1,6 @@
 {
   "name": "decky-animations",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "description": "Boot, suspend and screensaver animations for the Steam Deck: steamdeckrepo videos, GIFs, clocks, OLED art and live classics",
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
     "steam-deck",
     "screensaver"
   ],
+  "repository": "https://github.com/K1tsune12/decky-animations",
   "license": "BSD-3-Clause",
   "devDependencies": {
     "@decky/rollup": "^1.0.1",

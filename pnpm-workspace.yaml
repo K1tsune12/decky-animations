@@ -1,0 +1,4 @@
+minimumReleaseAgeStrict: true
+overrides:
+  "brace-expansion@1": ^1.1.21
+  "glob@10": ^15.0.17
