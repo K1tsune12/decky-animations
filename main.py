@@ -949,13 +949,19 @@ async def _download(url, dest, kind):
 # twice 4K: a tiny file can claim a picture so large that decoding it eats all
 # the memory (16000x16000 went past 4 GB on a Deck)
 _MAX_PIXELS = 4096 * 4096
+# a few kB within that size can still take over 2 GB to convert. With this limit
+# ffmpeg gives up by itself: running the system out of memory would stop the game,
+# or all of Decky. A 10-bit 4K video needs about 1.7 GB
+_MAX_MEMORY = 2 << 30
+_PRLIMIT = shutil.which("prlimit", path="/usr/bin:/bin")
 
 
 async def _ffmpeg_to_webm(src, args, dest):
     """Run ffmpeg on the file src with `args` (filters and codecs), writing a WebM
     to dest. Videos come from the internet, so a bug in one of ffmpeg's decoders
     must not hand over the system: like the rest of the backend it runs as the
-    user, not as root, and it may only open files."""
+    user, not as root, and it may only open files, and only as WebM or MP4: a
+    playlist in disguise could make it read other files."""
     # Decky is a PyInstaller bundle: it points LD_LIBRARY_PATH at its own (older)
     # libstdc++, which the system ffmpeg must not inherit.
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
@@ -967,8 +973,10 @@ async def _ffmpeg_to_webm(src, args, dest):
     try:
         os.close(fd)
         proc = await asyncio.create_subprocess_exec(
+            *([_PRLIMIT, f"--data={_MAX_MEMORY}"] if _PRLIMIT else []),
             _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-            "-protocol_whitelist", "file", "-max_pixels", str(_MAX_PIXELS), "-i", src, *args, "-f", "webm", tmp,
+            "-protocol_whitelist", "file", "-format_whitelist", "matroska,mov",
+            "-max_pixels", str(_MAX_PIXELS), "-i", src, *args, "-f", "webm", tmp,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             env=env,
         )
@@ -2100,6 +2108,7 @@ class Plugin:
         try:
             if slot not in MOVIE_FILES:
                 return {"ok": False, "error": "unknown slot"}
+            video_id = str(video_id or "")
             # any library video works: Steam's player sniffs the container, so an
             # MP4 behind the .webm override name plays fine (checked on a Deck)
             if video_id and video_id not in _state["installed"]:
