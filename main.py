@@ -191,7 +191,7 @@ def _load_json(path, default):
 
 def _checked_library(installed):
     """The library as read from state.json. That file sits in the user's home, so
-    its names are not to be trusted as paths: root would follow them anywhere."""
+    its names are not to be trusted as paths."""
     library = {}
     for video_id, entry in installed.items() if isinstance(installed, dict) else ():
         if not isinstance(entry, dict) or not _ID_RE.fullmatch(video_id) or entry.get("id") != video_id:
@@ -255,11 +255,10 @@ def _folder_name(title, video_id):
     return candidate
 
 
-# The backend runs as root (for the backlight), but everything it writes lives in
-# the user's home, which any program of the user can change. So every write goes
-# to a fresh temp file that then replaces the target (a symlink planted at the
-# target is replaced, never followed), ownership changes never follow symlinks,
-# and nothing is written or chowned unless its real path is inside the home.
+# Everything the plugin writes lives in the user's home, which any program of the
+# user can change. So every write goes to a fresh temp file that then replaces the
+# target (a symlink planted at the target is replaced, never followed), and nothing
+# is written unless its real path is inside the home.
 _HOME_REAL = os.path.realpath(decky.DECKY_USER_HOME)
 # temp files being written right now: cache cleanup must leave them alone
 _in_flight = set()
@@ -267,15 +266,6 @@ _in_flight = set()
 
 def _is_root():
     return getattr(os, "geteuid", lambda: -1)() == 0
-
-
-def _unprivileged():
-    """(uid, gid) of the user's account for a program that needs no root, or None
-    when there is nothing to drop (not root, or the home is root's own)."""
-    if not _is_root():
-        return None
-    st = os.stat(decky.DECKY_USER_HOME)
-    return (st.st_uid, st.st_gid) if st.st_uid != 0 else None
 
 
 def _inside_home(path):
@@ -365,21 +355,111 @@ def _link_or_copy(src, dst):
             os.remove(tmp)
 
 
-def _own_tree(path):
-    """Hand files the plugin made in the user's home back to the user, so Steam
-    and the user can manage them. Symlinks are never followed."""
-    if not _is_root() or not os.path.lexists(path) or not _inside_home(path):
+# Decky starts the backend as root, and only two things need that: the panel's
+# backlight and the kernel log. Both are opened once at the start and used through
+# these handles from then on; then root is given up for good (_drop_root), before
+# any video, download, setting or call from the UI is handled.
+_kmsg_fd = None
+_backlights = {}  # name -> {"bl_power": fd, "brightness": fd}
+
+
+def _open_root_only():
+    global _kmsg_fd
+    try:
+        _kmsg_fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as err:
+        decky.logger.warning(f"the kernel log is not available: {err}")
+    for name in sorted(os.listdir(BACKLIGHT_DIR)) if os.path.isdir(BACKLIGHT_DIR) else []:
+        fds = {}
+        try:
+            for key in ("bl_power", "brightness"):
+                fds[key] = os.open(os.path.join(BACKLIGHT_DIR, name, key), os.O_RDWR)
+            _backlights[name] = fds
+        except OSError as err:
+            for fd in fds.values():
+                os.close(fd)
+            decky.logger.warning(f"cannot control the backlight {name}: {err}")
+
+
+def _give_to_user(path, uid, gid):
+    """Hand over what earlier versions wrote as root. This runs as root on folders
+    the user can change, so it goes through folder handles: no symlink is
+    followed, and only files that belong to root change hands."""
+    try:
+        top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return  # not there, or not a real folder
+    try:
+        # where the handle really is, not where the path pointed a moment ago
+        real = os.readlink(f"/proc/self/fd/{top}")
+        plugins = os.path.realpath(os.path.join(DECKY_HOME, "plugins"))
+        if not _inside_home(real) or real == plugins or real.startswith(plugins + os.sep):
+            decky.logger.warning(f"leaving the owner of {path} alone: it is really {real}")
+            return
+        if os.fstat(top).st_uid == 0:
+            os.fchown(top, uid, gid)
+        for _, dirs, files, folder in os.fwalk(".", follow_symlinks=False, dir_fd=top):
+            for name in dirs + files:
+                try:
+                    if os.stat(name, dir_fd=folder, follow_symlinks=False).st_uid == 0:
+                        os.chown(name, uid, gid, dir_fd=folder, follow_symlinks=False)
+                except OSError:
+                    pass
+    finally:
+        os.close(top)
+
+
+def _folders_once_root():
+    """Folders where a version up to 0.17.4 may have left files owned by root."""
+    names = (os.path.basename(decky.DECKY_PLUGIN_RUNTIME_DIR), *_OLD_PLUGIN_NAMES)
+    for base in (decky.DECKY_PLUGIN_RUNTIME_DIR, decky.DECKY_PLUGIN_SETTINGS_DIR, decky.DECKY_PLUGIN_LOG_DIR):
+        for name in names:
+            yield os.path.join(os.path.dirname(base), name)
+    yield os.path.dirname(MOVIES_DIR)  # uioverrides, with the screensavers in it
+    yield CUSTOM_DIR
+    yield from _OLD_CUSTOM_DIRS
+    if os.path.isdir(BACKUP_DIR):
+        for name in os.listdir(BACKUP_DIR):
+            if name.startswith(_AC_BACKUP_PREFIX):
+                yield os.path.join(BACKUP_DIR, name)
+
+
+def _drop_root():
+    """Do the few things that need root, then become the user for good: no way
+    back, no capabilities, no extra groups. Nothing to give up when the backend
+    is not root, or when the home is root's own."""
+    _open_root_only()
+    home = os.stat(decky.DECKY_USER_HOME)
+    uid, gid = home.st_uid, home.st_gid
+    drop = _is_root() and uid != 0
+    if drop:
+        os.setgroups([])
+        for path in _folders_once_root():
+            _give_to_user(path, uid, gid)
+        # the move from an earlier name needs no root; removing the old copy does
+        # (Decky keeps the plugins folder root's), so root comes back just for that
+        os.setegid(gid)
+        os.seteuid(uid)
+    try:
+        _migrate_old_name()
+        if drop:
+            os.seteuid(0)
+        if os.path.exists(STATE_PATH):
+            _removed_old[:] = _remove_old_installs()
+    except Exception:  # pylint: disable=broad-except
+        decky.logger.exception("migration from the old plugin name failed")
+    if not drop:
         return
-    st = os.stat(decky.DECKY_USER_HOME)
-    if os.path.islink(path):
-        os.lchown(path, st.st_uid, st.st_gid)
-        return
-    for root, dirs, files in os.walk(path):
-        for name in [root] + [os.path.join(root, n) for n in dirs + files]:
-            try:
-                os.chown(name, st.st_uid, st.st_gid, follow_symlinks=False)
-            except OSError:
-                pass
+    os.seteuid(0)
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    # root's home and session folders are out of reach now, for ffmpeg too
+    for key in [k for k in os.environ if k.startswith("XDG_") or k == "LOGNAME"]:
+        del os.environ[key]
+    os.environ["HOME"] = decky.DECKY_USER_HOME
+    os.environ["USER"] = decky.DECKY_USER
+    decky.logger.info(f"running as uid {uid}; root only opened: "
+                      f"{', '.join([*(['kernel log'] if _kmsg_fd is not None else []), *_backlights]) or 'nothing'}")
 
 
 _ASSET_TAG_RE = re.compile(r'<(script|link)\b([^>]*?)\b(src|href)="([\w.-]+\.(?:js|css))"([^>]*?)\s*/?>(</script>)?')
@@ -606,17 +686,16 @@ def _write_single(video_id):
     for stale in os.listdir(path):
         if stale.startswith("video.") and stale != name:
             os.remove(os.path.join(path, stale))
-    _own_tree(path)
 
 
 def _set_backlight(on):
-    """Turn the panel dark or bring it back. Needs root (plugin flag).
+    """Turn the panel dark or bring it back, through the handles opened as root.
 
     bl_power alone does nothing on the OLED Deck (its brightness is driven
     over the panel's own interface), so the brightness itself goes to 0 and
     is restored afterwards; the saved value lives in the flag file so it
     survives a plugin restart."""
-    names = os.listdir(BACKLIGHT_DIR) if os.path.isdir(BACKLIGHT_DIR) else []
+    names = list(_backlights)
     if not names:
         # an external display (TV, monitor) has no backlight: nothing to undo
         if on:
@@ -625,16 +704,11 @@ def _set_backlight(on):
             return
         raise RuntimeError("no backlight device found")
 
-    def path(name, key):
-        return os.path.join(BACKLIGHT_DIR, name, key)
-
     def write(name, key, value):
-        with open(path(name, key), "w", encoding="ascii") as f:
-            f.write(str(value))
+        os.pwrite(_backlights[name][key], str(value).encode("ascii"), 0)
 
     def read(name, key):
-        with open(path(name, key), encoding="ascii") as f:
-            return f.read().strip()
+        return os.pread(_backlights[name][key], 64, 0).decode("ascii").strip()
 
     if on:
         saved = _load_json(_DISPLAY_OFF_FLAG, {})
@@ -657,6 +731,7 @@ def _set_backlight(on):
         if not os.path.exists(_DISPLAY_OFF_FLAG):
             _write_text(_DISPLAY_OFF_FLAG, json.dumps(saved))
     decky.logger.info(f"display {'on' if on else 'off'} ({', '.join(names)})")
+
 
 def _remove_folder(folder):
     path = os.path.join(SCREENSAVERS_DIR, folder)
@@ -732,7 +807,6 @@ def _sync_shuffle():
     # classics run in a same-origin iframe, so they get their own copy here
     for c in classics:
         _write_classic_files(os.path.join(path, "classics", c), c, standalone=False)
-    _own_tree(path)
 
 
 def _classic_folder(classic_id):
@@ -806,7 +880,6 @@ def _write_classic(classic_id):
     path = os.path.join(SCREENSAVERS_DIR, _classic_folder(classic_id))
     _write_classic_files(path, classic_id)
     _write_marker(path)
-    _own_tree(path)
 
 
 # Big files: no overall limit (aiohttp's default ends any request after 5 minutes),
@@ -881,34 +954,23 @@ _MAX_PIXELS = 4096 * 4096
 async def _ffmpeg_to_webm(src, args, dest):
     """Run ffmpeg on the file src with `args` (filters and codecs), writing a WebM
     to dest. Videos come from the internet, so a bug in one of ffmpeg's decoders
-    must not hand over the system: it runs as the user, not as root, and may
-    only open files."""
-    account = _unprivileged()
+    must not hand over the system: like the rest of the backend it runs as the
+    user, not as root, and it may only open files."""
     # Decky is a PyInstaller bundle: it points LD_LIBRARY_PATH at its own (older)
     # libstdc++, which the system ffmpeg must not inherit.
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
     if os.environ.get("LD_LIBRARY_PATH_ORIG"):
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
-    drop = {}
-    if account:
-        drop = {"user": account[0], "group": account[1], "extra_groups": []}
-        # the backend's own HOME and XDG folders are root's
-        env = {k: v for k, v in env.items() if not k.startswith("XDG_") and k not in ("USER", "LOGNAME")}
-        env["HOME"] = decky.DECKY_USER_HOME
     fd, tmp = _temp_beside(dest + ".webm")
     _in_flight.add(tmp)
     proc = None
     try:
-        try:
-            if account:
-                os.fchown(fd, *account)
-        finally:
-            os.close(fd)
+        os.close(fd)
         proc = await asyncio.create_subprocess_exec(
             _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
             "-protocol_whitelist", "file", "-max_pixels", str(_MAX_PIXELS), "-i", src, *args, "-f", "webm", tmp,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            env=env, **drop,
+            env=env,
         )
         try:
             _, err = await asyncio.wait_for(proc.communicate(), 900)
@@ -963,7 +1025,6 @@ async def _fitted_movie(video_id, fit):
          "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"],
         dest,
     )
-    _own_tree(MOVIES_CACHE)
     return dest
 
 
@@ -1016,7 +1077,6 @@ async def _lead_movie(video_id, fit, base):
          "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"],
         dest,
     )
-    _own_tree(MOVIES_CACHE)
     return dest
 
 
@@ -1026,25 +1086,24 @@ _boot_lead_active = False
 
 
 def _kernel_messages():
-    """The kernel log as it stands (the backend runs as root)."""
+    """The kernel log as it stands, through the handle opened as root."""
+    if _kmsg_fd is None:
+        raise RuntimeError("the kernel log is not available")
     out = []
-    fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        while True:
-            try:
-                record = os.read(fd, 8192)
-            except BlockingIOError:
-                break
-            except OSError as err:
-                if err.errno == errno.EPIPE:  # a record was overwritten while reading
-                    continue
-                raise
-            if not record:
-                break
-            message = record.decode("utf-8", "replace").partition(";")[2]
-            out.append(message.split("\n", 1)[0])
-    finally:
-        os.close(fd)
+    os.lseek(_kmsg_fd, 0, os.SEEK_SET)  # back to the oldest record
+    while True:
+        try:
+            record = os.read(_kmsg_fd, 8192)
+        except BlockingIOError:
+            break
+        except OSError as err:
+            if err.errno == errno.EPIPE:  # a record was overwritten while reading
+                continue
+            raise
+        if not record:
+            break
+        message = record.decode("utf-8", "replace").partition(";")[2]
+        out.append(message.split("\n", 1)[0])
     return out
 
 
@@ -1275,11 +1334,7 @@ async def _apply_movies(boot_lead=False):
             # the new link replaces the old one in one step: the slot is never empty
             tmp = f"{path}.{os.urandom(6).hex()}.tmp"
             os.symlink(target, tmp)
-            if _is_root():
-                st = os.stat(decky.DECKY_USER_HOME)
-                os.lchown(tmp, st.st_uid, st.st_gid)
             os.replace(tmp, path)
-        _own_tree(MOVIES_DIR)
     if lead_job:
         _prepare_boot_lead(*lead_job)
 
@@ -1326,12 +1381,7 @@ def _ac_backup(ac_data, ac_config):
     """Back up Animation Changer: hardlinks for the videos (no extra space), a
     copy of its config, and where both came from (for restoring)."""
     backup = os.path.join(BACKUP_DIR, f"{_AC_BACKUP_PREFIX}{time.strftime('%Y-%m-%d %H%M%S')}")
-    new_backup_dir = not os.path.isdir(BACKUP_DIR)
     _make_dir(BACKUP_DIR)
-    if new_backup_dir and _is_root():
-        # made by root just now: the user must be able to manage their backups
-        st = os.stat(decky.DECKY_USER_HOME)
-        os.lchown(BACKUP_DIR, st.st_uid, st.st_gid)
     if os.path.isdir(ac_data):
         _link_tree(ac_data, os.path.join(backup, "data"))
     _make_dir(backup, ours=True)
@@ -1343,14 +1393,13 @@ def _ac_backup(ac_data, ac_config):
         os.path.join(backup, "backup.json"),
         json.dumps({"data": ac_data, "config": ac_config, "created": time.time()}, indent=2),
     )
-    _own_tree(backup)
     return backup
 
 
 def _ac_restore_target(meta):
     """Where a restore may write: the Animation Changer found on this Deck, or
     else the paths recorded in backup.json, but only if they are Decky's own
-    data/settings folders for a plugin (never anything else root could reach)."""
+    data/settings folders for a plugin (never anything else)."""
     found = _find_animation_changer()
     if found:
         return found
@@ -1547,24 +1596,12 @@ class Plugin:
 
     async def _main(self):
         global _repo
-        try:
-            _migrate_old_name()
-            if os.path.exists(STATE_PATH):
-                _removed_old[:] = _remove_old_installs()
-        except Exception:  # pylint: disable=broad-except
-            decky.logger.exception("migration from the old plugin name failed")
+        _drop_root()
         os.makedirs(VIDEOS_DIR, exist_ok=True)
         try:
             _make_dir(SCREENSAVERS_DIR)
             if not os.path.isdir(CUSTOM_DIR):
-                videos = os.path.dirname(CUSTOM_DIR)
-                new_videos = not os.path.isdir(videos)
                 _make_dir(CUSTOM_DIR)
-                # hand back only what was made here, never the rest of ~/Videos
-                _own_tree(CUSTOM_DIR)
-                if new_videos and _is_root():
-                    st = os.stat(decky.DECKY_USER_HOME)
-                    os.lchown(videos, st.st_uid, st.st_gid)
         except Exception:  # pylint: disable=broad-except
             # a folder pointing somewhere odd must not keep the whole plugin from loading
             decky.logger.exception("could not prepare the screensaver or custom video folder")
@@ -1697,7 +1734,6 @@ class Plugin:
                 # leave an entry pointing at a file that is gone
                 _save_state()
                 os.remove(src)
-                _own_tree(VIDEOS_DIR)
                 _sync_entry(video_id)
                 done += 1
             except asyncio.CancelledError:
@@ -1856,7 +1892,6 @@ class Plugin:
             finally:
                 if os.path.lexists(tmp):
                     os.remove(tmp)
-            _own_tree(CUSTOM_DIR)
             entry = await _import_file(dest)
             _sync_shuffle()
             _save_state()
@@ -1877,7 +1912,7 @@ class Plugin:
                 try:
                     await _import_file(src)
                     added += 1
-                except RuntimeError:
+                except (RuntimeError, OSError):
                     skipped.append(name)
             _sync_shuffle()
             _save_state()
@@ -1970,7 +2005,6 @@ class Plugin:
                 {"mode": "single", "videos": [name], "fits": [fit], "boomerang": boomerang, "plays": 0},
             )
             _link_or_copy(src, os.path.join(path, name))
-            _own_tree(path)
             return {"ok": True, "folder": PREVIEW_FOLDER}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("prepare_preview failed")
@@ -2002,7 +2036,6 @@ class Plugin:
                     PREVIEW_FOLDER,
                     {"mode": "single", "videos": [url], "fits": [_default_fit()], "boomerang": False, "plays": 0},
                 )
-            _own_tree(path)
             return {"ok": True, "folder": PREVIEW_FOLDER}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("prepare_preview_media failed")
@@ -2026,7 +2059,6 @@ class Plugin:
             path = os.path.join(SCREENSAVERS_DIR, PREVIEW_FOLDER)
             _write_classic_files(path, classic_id, standalone=False)
             _write_marker(path)
-            _own_tree(path)
             return {"ok": True, "folder": PREVIEW_FOLDER}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("prepare_preview_classic failed")
@@ -2166,8 +2198,6 @@ class Plugin:
                 if os.path.isfile(ac_config):
                     _copy_file(ac_config, ac_config + ".before-restore")
                 _copy_file(saved, ac_config)
-            _own_tree(ac_data)
-            _own_tree(os.path.dirname(ac_config))
             return {"ok": True, "state": _public_state()}
         except Exception as err:  # pylint: disable=broad-except
             decky.logger.exception("restore_ac_backup failed")
@@ -2459,7 +2489,6 @@ class Plugin:
                         # converted or not, the H.264 file is of no use (Steam can't play it)
                         os.remove(os.path.join(VIDEOS_DIR, name))
                     name = webm
-                    _own_tree(VIDEOS_DIR)
                 title = str(gif.get("title") or "GIF").strip()[:80] or "GIF"
                 thumb = str(gif.get("thumbnail") or "")
                 extra = {
