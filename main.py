@@ -760,7 +760,8 @@ def _classic_page(classic_id):
             return f.read().replace("</script", "<\\/script")
 
     head = [f"<style>{read('common.css')}</style>", f"<script>{read('common.js')}</script>",
-            f"<script>window.CLASSIC_CONFIG = {json.dumps(options)};</script>"]
+            # "<" escaped: no option can close the script tag it is written in
+            "<script>window.CLASSIC_CONFIG = " + json.dumps(options).replace("<", "\\u003c") + ";</script>"]
     if clock:
         head.append(f"<script>{read('clock.js')}</script>")
     body = [f"<script>{read(os.path.join(classic_id, 'main.js'))}</script>"]
