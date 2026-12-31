@@ -14,6 +14,7 @@ import errno
 import hashlib
 import html
 import json
+import math
 import os
 import random
 import re
@@ -182,7 +183,8 @@ _repo = {"fetched_at": 0, "posts": []}
 def _load_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            # NaN and Infinity are not JSON: the frontend could not read them back
+            return json.load(f, parse_constant=lambda _: 0)
     except (OSError, ValueError):
         return default
 
@@ -423,7 +425,11 @@ def _mp4_duration(path):
         with open(path, "rb") as f:
             end = os.fstat(f.fileno()).st_size
             pos = 0
-            while pos + 8 <= end:
+            # a real file has a handful of top-level boxes; millions of tiny ones
+            # would keep the whole backend busy here
+            for _ in range(10_000):
+                if pos + 8 > end:
+                    break
                 f.seek(pos)
                 size, kind = struct.unpack(">I4s", f.read(8))
                 header = 8
@@ -466,7 +472,14 @@ def _video_kind(path):
 
 
 def _video_duration(path):
-    return _mp4_duration(path) if path.endswith(".mp4") else _webm_duration(path)
+    """Seconds, or 0 when the file doesn't say. The header is whatever its author
+    wrote, and NaN or infinity there would end up in the state sent to the
+    frontend as invalid JSON, leaving the plugin's pages unable to load."""
+    try:
+        seconds = _mp4_duration(path) if path.endswith(".mp4") else _webm_duration(path)
+    except (ArithmeticError, IndexError, struct.error):
+        return 0.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
 
 
 def _video_file(video_id):
