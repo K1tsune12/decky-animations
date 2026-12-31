@@ -189,6 +189,24 @@ def _load_json(path, default):
         return default
 
 
+def _checked_library(installed):
+    """The library as read from state.json. That file sits in the user's home, so
+    its names are not to be trusted as paths: root would follow them anywhere."""
+    library = {}
+    for video_id, entry in installed.items() if isinstance(installed, dict) else ():
+        if not isinstance(entry, dict) or not _ID_RE.fullmatch(video_id) or entry.get("id") != video_id:
+            decky.logger.warning(f"ignoring a damaged library entry: {video_id!r}")
+            continue
+        if "file" in entry and entry["file"] not in (f"{video_id}.webm", f"{video_id}.mp4"):
+            del entry["file"]
+        folder = entry.get("folder")
+        if not isinstance(folder, str) or not folder or folder.startswith(".") or "/" in folder:
+            # not a valid name either, so the startup check picks a new one
+            entry["folder"] = "?"
+        library[video_id] = entry
+    return library
+
+
 def _save_state():
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     _write_text(STATE_PATH, json.dumps(_state, indent=2))
@@ -1546,7 +1564,7 @@ class Plugin:
             decky.logger.exception("could not prepare the screensaver or custom video folder")
         loaded = _load_json(STATE_PATH, {})
         loaded = loaded if isinstance(loaded, dict) else {}
-        _state["installed"] = loaded.get("installed", {})
+        _state["installed"] = _checked_library(loaded.get("installed"))
         _state["migratedFrom"] = str(loaded.get("migratedFrom", ""))
         for entry in _state["installed"].values():
             src = entry.get("source", "")
