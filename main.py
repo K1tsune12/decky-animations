@@ -873,6 +873,11 @@ async def _download(url, dest, kind):
             os.remove(tmp)
 
 
+# twice 4K: a tiny file can claim a picture so large that decoding it eats all
+# the memory (16000x16000 went past 4 GB on a Deck)
+_MAX_PIXELS = 4096 * 4096
+
+
 async def _ffmpeg_to_webm(src, args, dest):
     """Run ffmpeg on the file src with `args` (filters and codecs), writing a WebM
     to dest. Videos come from the internet, so a bug in one of ffmpeg's decoders
@@ -901,7 +906,7 @@ async def _ffmpeg_to_webm(src, args, dest):
             os.close(fd)
         proc = await asyncio.create_subprocess_exec(
             _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-            "-protocol_whitelist", "file", "-i", src, *args, "-f", "webm", tmp,
+            "-protocol_whitelist", "file", "-max_pixels", str(_MAX_PIXELS), "-i", src, *args, "-f", "webm", tmp,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             env=env, **drop,
         )
