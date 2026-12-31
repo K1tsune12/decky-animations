@@ -31,7 +31,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin. Brow
   - 🕰️ **Clocks**: Digital, Analog, Rings and Aurora.
   - ✨ **Ambient art**: Fireflies, Northern Lights, Fireworks, Lava Lamp and Silk.
 - 🐸 **GIFs**: search GIPHY in a grid (with your own free API key) or just paste a GIPHY link.
-- 📁 **Your own videos**: `.webm` or `.mp4` (H.264, HEVC, VP9, AV1) from a direct link, any file on the Deck, or a whole folder at once.
+- 📁 **Your own videos**: `.webm` or `.mp4` (H.264, HEVC, VP9, AV1) from a direct `https` link, any file on the Deck, or a whole folder at once.
 
 ### 📚 Library
 - 🗂️ Everything you add in one list, as a list or a grid, with **filters** (screensavers, boot, suspend, custom, GIFs, classics) and **search** by name, author, type or **#tags**.
@@ -89,7 +89,8 @@ Install `Decky-Animations.zip` as above. On first start it moves your settings, 
 | 🔁 Boomerang | Chromium can't play video backwards, so the first forward pass snapshots each frame (`requestVideoFrameCallback`) and plays them back on a canvas. |
 | 🌅 Boot & suspend | Symlinks in `~/.steam/root/config/uioverrides/movies/`. Only symlinks are ever replaced; a real file you put there is kept as `*.orig`. Any WebM or MP4 works, since Steam's player detects the format from the content. |
 | ⚙️ Active screensaver & timeouts | Steam client settings, written with `SteamClient.Settings.SetSetting` and read live from `RegisterForSettingsArrayChanges`. |
-| 🌑 Display off | Steam's own Gamescope service switches the panel off (the backlight in `/sys/class/backlight` is only a fallback, one reason the backend runs as root). Files it creates in your home are handed back to your user, and the display always comes back on when the screensaver closes or the plugin reloads. |
+| 🌑 Display off | Steam's own Gamescope service switches the panel off (the backlight in `/sys/class/backlight` is only a fallback). The display always comes back on when the screensaver closes or the plugin reloads. |
+| 🔒 Why it runs as root | Two things need it: the backlight fallback above, and reading the kernel log (`/dev/kmsg`), which tells when a TV has finished switching modes so the first boot video isn't cut. Everything else stays inside your home and is handed back to your user. Videos are converted by an `ffmpeg` that runs as your user, without root or extra groups, and only reads local files. Importing from a link takes `https` only, redirects included. |
 | 🧩 Steam quirks handled | The idle screensaver no longer flickers away when a menu is open (it's restarted as a forced one), and touch scrolling no longer snaps back to the focused item. |
 
 🗂️ Uninstalling only removes the screensaver folders the plugin generated. Your library, settings and backups stay on the Deck.

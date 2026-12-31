@@ -9,6 +9,7 @@ so it costs no extra disk space.
 """
 
 import asyncio
+import contextlib
 import errno
 import hashlib
 import html
@@ -24,6 +25,7 @@ from urllib.parse import unquote
 
 import aiohttp
 import decky
+from yarl import URL
 
 try:
     import certifi
@@ -245,6 +247,15 @@ _in_flight = set()
 
 def _is_root():
     return getattr(os, "geteuid", lambda: -1)() == 0
+
+
+def _unprivileged():
+    """(uid, gid) of the user's account for a program that needs no root, or None
+    when there is nothing to drop (not root, or the home is root's own)."""
+    if not _is_root():
+        return None
+    st = os.stat(decky.DECKY_USER_HOME)
+    return (st.st_uid, st.st_gid) if st.st_uid != 0 else None
 
 
 def _inside_home(path):
@@ -770,17 +781,35 @@ def _write_classic(classic_id):
 # but give up on a connection that stalls. API calls get a plain overall limit.
 _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
 _API_TIMEOUT = aiohttp.ClientTimeout(total=60)
+_MAX_REDIRECTS = 10
+
+
+@contextlib.asynccontextmanager
+async def _get_https(web, url):
+    """GET url following redirects by hand, so that every hop is known to be
+    https before it is requested (aiohttp would follow one to plain http)."""
+    url = URL(url)
+    for _ in range(_MAX_REDIRECTS + 1):
+        if url.scheme != "https":
+            raise RuntimeError("only https links can be downloaded (this one is, or redirects to, something else)")
+        async with web.get(url, ssl=_SSL_CTX, allow_redirects=False) as res:
+            location = res.headers.get("Location")
+            if res.status not in (301, 302, 303, 307, 308) or not location:
+                yield res
+                return
+            url = res.url.join(URL(location))
+    raise RuntimeError("too many redirects")
 
 
 async def _stream_to_file(url, dest):
-    """GET url into a fresh temp file next to dest, at most _MAX_URL_BYTES.
-    Returns the temp path (the caller moves or removes it)."""
+    """GET url (https only) into a fresh temp file next to dest, at most
+    _MAX_URL_BYTES. Returns the temp path (the caller moves or removes it)."""
     fd, tmp = _temp_beside(dest)
     _in_flight.add(tmp)
     try:
         with os.fdopen(fd, "wb") as f:
             async with aiohttp.ClientSession(timeout=_DOWNLOAD_TIMEOUT) as web:
-                async with web.get(url, ssl=_SSL_CTX) as res:
+                async with _get_https(web, url) as res:
                     if res.status != 200:
                         raise RuntimeError(f"HTTP {res.status}")
                     size = 0
@@ -812,21 +841,37 @@ async def _download(url, dest, kind):
             os.remove(tmp)
 
 
-async def _ffmpeg_to_webm(args, dest):
-    """Run ffmpeg with `args` (input and filters) writing a WebM to dest."""
-    fd, tmp = _temp_beside(dest + ".webm")
-    os.close(fd)
-    _in_flight.add(tmp)
+async def _ffmpeg_to_webm(src, args, dest):
+    """Run ffmpeg on the file src with `args` (filters and codecs), writing a WebM
+    to dest. Videos come from the internet, so a bug in one of ffmpeg's decoders
+    must not hand over the system: it runs as the user, not as root, and may
+    only open files."""
+    account = _unprivileged()
     # Decky is a PyInstaller bundle: it points LD_LIBRARY_PATH at its own (older)
     # libstdc++, which the system ffmpeg must not inherit.
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
     if os.environ.get("LD_LIBRARY_PATH_ORIG"):
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+    drop = {}
+    if account:
+        drop = {"user": account[0], "group": account[1], "extra_groups": []}
+        # the backend's own HOME and XDG folders are root's
+        env = {k: v for k, v in env.items() if not k.startswith("XDG_") and k not in ("USER", "LOGNAME")}
+        env["HOME"] = decky.DECKY_USER_HOME
+    fd, tmp = _temp_beside(dest + ".webm")
+    _in_flight.add(tmp)
     proc = None
     try:
+        try:
+            if account:
+                os.fchown(fd, *account)
+        finally:
+            os.close(fd)
         proc = await asyncio.create_subprocess_exec(
-            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args, "-f", "webm", tmp,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=env,
+            _FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "file", "-i", src, *args, "-f", "webm", tmp,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            env=env, **drop,
         )
         try:
             _, err = await asyncio.wait_for(proc.communicate(), 900)
@@ -851,7 +896,8 @@ async def _ffmpeg_to_webm(args, dest):
 async def _to_webm(src, dest):
     """Convert a video to VP9 WebM (a GIF-sized clip takes a second or two)."""
     await _ffmpeg_to_webm(
-        ["-i", src, "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "32", "-row-mt", "1", "-cpu-used", "4", "-pix_fmt", "yuv420p", "-an"],
+        src,
+        ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "32", "-row-mt", "1", "-cpu-used", "4", "-pix_fmt", "yuv420p", "-an"],
         dest,
     )
 
@@ -875,7 +921,8 @@ async def _fitted_movie(video_id, fit):
         return dest
     decky.logger.info(f"re-encoding {video_id} as {fit} 1920x1080 for the boot/suspend player")
     await _ffmpeg_to_webm(
-        ["-i", src, "-vf", _MOVIE_FILTERS[fit], "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "5",
+        src,
+        ["-vf", _MOVIE_FILTERS[fit], "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "5",
          "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"],
         dest,
     )
@@ -926,7 +973,8 @@ async def _lead_movie(video_id, fit, base):
     decky.logger.info(f"adding a {BOOT_LEAD_SEC} s lead-in to {video_id} for the first boot on a TV")
     ms = int(BOOT_LEAD_SEC * 1000)
     await _ffmpeg_to_webm(
-        ["-i", base, "-vf", f"tpad=start_duration={BOOT_LEAD_SEC}:color=black", "-af", f"adelay={ms}:all=1",
+        base,
+        ["-vf", f"tpad=start_duration={BOOT_LEAD_SEC}:color=black", "-af", f"adelay={ms}:all=1",
          "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-row-mt", "1", "-cpu-used", "5",
          "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k"],
         dest,
@@ -1752,8 +1800,8 @@ class Plugin:
         add it to the library, like a file picked on the Deck."""
         try:
             url = str(url or "").strip()
-            if not re.match(r"^https?://", url):
-                return {"ok": False, "error": "use a direct http(s) link to a .webm or .mp4 file"}
+            if not url.lower().startswith("https://"):
+                return {"ok": False, "error": "use a direct https link to a .webm or .mp4 file"}
             base = re.sub(r"[^\w .()-]+", "", os.path.basename(unquote(url.split("?")[0].split("#")[0])))
             stem = os.path.splitext(base)[0].strip(" .") or "video"
             _make_dir(CUSTOM_DIR)
